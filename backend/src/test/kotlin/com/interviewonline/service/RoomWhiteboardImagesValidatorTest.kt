@@ -56,15 +56,15 @@ class RoomWhiteboardImagesValidatorTest {
 
     @Test fun `board decoded file budget permits twenty MiB and rejects one more file`() {
         val large = mapper.valueToTree<com.fasterxml.jackson.databind.JsonNode>(file(png.copyOf(5 * 1024 * 1024)))
-        val files = (0..3).associate { "asset-$it" to large }
-        val elements = (0..3).map { mapper.valueToTree<com.fasterxml.jackson.databind.JsonNode>(image() + mapOf("id" to "image-$it", "fileId" to "asset-$it")) }
-        assertDoesNotThrow { validator.validateScene(elements, files) }
-        assertThrows(ApiException::class.java) { validator.validateScene(elements, files + ("extra" to mapper.valueToTree<com.fasterxml.jackson.databind.JsonNode>(file()))) }
+        val usage = WhiteboardUsage(files = 4, fileBytes = 4 * validator.decodedFileSize(large))
+        assertDoesNotThrow { validator.validateUsage(usage) }
+        val error = assertThrows(ApiException::class.java) { validator.validateUsage(usage.copy(files = 5, fileBytes = usage.fileBytes + 1)) }
+        assertEquals("WHITEBOARD_SCENE_LIMIT", error.code)
     }
 
-    @Test fun `images do not relax the existing half megabyte element operation budget`() {
+    @Test fun `images do not relax the two megabyte element operation budget`() {
         val base = image().filterKeys { it !in setOf("fileId", "status", "scale", "crop") }
-        val texts = (1..3).map { base + mapOf("id" to "text-$it", "type" to "text", "text" to "a".repeat(100_000), "originalText" to "a".repeat(100_000), "fontSize" to 24, "fontFamily" to 5) }
+        val texts = (1..11).map { base + mapOf("id" to "text-$it", "type" to "text", "text" to "a".repeat(100_000), "originalText" to "a".repeat(100_000), "fontSize" to 24, "fontFamily" to 5) }
         val largeElements = request(emptyMap()).deepCopy<com.fasterxml.jackson.databind.node.ObjectNode>().also { it.set<com.fasterxml.jackson.databind.JsonNode>("elements", mapper.valueToTree(texts)) }
         assertThrows(ApiException::class.java) { validator.readRequest(largeElements) }
         rejected((1..101).associate { "file-$it" to (file() + mapOf("id" to "file-$it")) })

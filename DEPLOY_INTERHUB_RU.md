@@ -233,9 +233,18 @@ curl -fsS https://interview.vtools.tech/api/auth/social/providers
 
 Если перед InterHub есть отдельный HTTP-прокси, сохраните исключение журналирования кодов на OAuth callback и передачу SSE без буферизации. Встроенный nginx содержит эти правила. [Настройки внешнего прокси](specs/references/2026-11-18-learning-social-login-deploy.md#5-прокси-и-ресурсы-холстов)
 
+Для больших диаграмм внешний прокси должен принимать до 20 МиБ тела запроса на маршруте `/api/rooms/<код>/diagram/changes`. Встроенный nginx задаёт этот предел для указанного маршрута.
+
 ## 5. Верните предыдущие образы при ошибке
 
 Если сборка завершилась ошибкой до запуска контейнеров, сначала посмотрите `interhub_compose ps`. Если новая версия уже запущена, запишите путь резервного каталога в `INTERHUB_BACKUP` и используйте функцию `interhub_compose` из раздела 2. Команды возвращают предыдущие образы и настройки. Рабочий том PostgreSQL сохраняется.
+
+При возврате с V47 или новее к backend до V47 сначала остановите backend и перенесите принятые элементы и файлы досок обратно в формат старой версии. Скрипт сохраняет ревизии и квитанции и работает в одной транзакции. Держите backend остановленным до запуска возвращаемого образа. [SQL для возврата досок](deploy/scripts/materialize-whiteboards-for-rollback.sql)
+
+```bash
+interhub_compose stop backend
+interhub_compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < deploy/scripts/materialize-whiteboards-for-rollback.sql
+```
 
 ```bash
 test -s "$INTERHUB_BACKUP/server.env"

@@ -55,7 +55,8 @@ class RoomWhiteboardImagesIntegrationTest(
         assertEquals(200, save(room, candidate, board, listOf(original), files, operation).response.status)
         assertEquals(1, body(get(room, observer)).path("sequence").asInt())
         assertEquals(mapper.valueToTree<JsonNode>(files), body(get(room, observer)).path("files"))
-        assertEquals(mapper.valueToTree<JsonNode>(files), mapper.readTree(jdbc.queryForObject("SELECT files FROM room_whiteboards WHERE id=?", String::class.java, board)))
+        assertEquals(mapper.valueToTree<JsonNode>(file("asset")), mapper.readTree(jdbc.queryForObject(
+            "SELECT data FROM room_whiteboard_files WHERE board_id=? AND file_id='asset'", String::class.java, board)))
         val changed = messages(observer.result).last { it.path("type").asText() == "whiteboard_changed" }
         assertFalse(changed.toString().contains("data:image"))
         assertEquals(1, changed.path("payload").path("sequence").asInt())
@@ -121,16 +122,51 @@ class RoomWhiteboardImagesIntegrationTest(
         assertEquals(400, get(room, observer, knownFileIds = "asset-a,__proto__").response.status)
         assertEquals(400, get(room, observer, knownFileIds = (1..101).joinToString(",") { "file-$it" }).response.status)
         jdbc.execute("CREATE FUNCTION reject_unchanged_asset_write() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''Image bytes rewritten during an element update''; END;'")
-        jdbc.execute("CREATE TRIGGER image_bytes_write_guard BEFORE UPDATE OF files ON room_whiteboards FOR EACH ROW WHEN (OLD.id = '$board') EXECUTE FUNCTION reject_unchanged_asset_write()")
+        jdbc.execute("CREATE TRIGGER image_bytes_write_guard BEFORE INSERT OR UPDATE ON room_whiteboard_files FOR EACH ROW WHEN (NEW.board_id = '$board') EXECUTE FUNCTION reject_unchanged_asset_write()")
         try {
             val moved = save(room, candidate, board, listOf(image("first", "asset-a") + mapOf("version" to 2, "x" to 50)))
             assertEquals(200, moved.response.status, moved.response.contentAsString)
         } finally {
-            jdbc.execute("DROP TRIGGER image_bytes_write_guard ON room_whiteboards")
+            jdbc.execute("DROP TRIGGER image_bytes_write_guard ON room_whiteboard_files")
             jdbc.execute("DROP FUNCTION reject_unchanged_asset_write()")
         }
         assertTrue(body(get(room, observer, knownFileIds = "asset-a,asset-b")).path("files").isEmpty)
         assertEquals(3, body(get(room, observer)).path("sequence").asInt())
+    }
+
+    @Test fun `delta reads include only unknown files referenced by the returned elements`() {
+        val room = room(); val actor = connect(room); val reader = connect(room, true)
+        val board = body(get(room, actor)).path("boardId").asText()
+        assertEquals(200, save(room, actor, board, listOf(image("a", "asset-a")), mapOf("asset-a" to file("asset-a"))).response.status)
+        assertEquals(200, save(room, actor, board, listOf(image("b", "asset-b")), mapOf("asset-b" to file("asset-b"))).response.status)
+
+        val delta = body(get(room, reader, after = 1))
+        assertTrue(delta.path("isDelta").asBoolean())
+        assertEquals("b", delta.path("elements").single().path("id").asText())
+        assertEquals(setOf("asset-b"), delta.path("files").fieldNames().asSequence().toSet())
+        assertTrue(body(get(room, reader, knownFileIds = "asset-b", after = 1)).path("files").isEmpty)
+        assertTrue(body(get(room, reader, after = 2)).path("files").isEmpty)
+        assertEquals(setOf("asset-a", "asset-b"), body(get(room, reader)).path("files").fieldNames().asSequence().toSet())
+    }
+
+    @Test fun `one-time legacy import keeps existing asset bytes available to subsequent edits`() {
+        val room = room(); val actor = connect(room); val board = body(get(room, actor)).path("boardId").asText()
+        val files = mapOf("old-asset" to file("old-asset"))
+        jdbc.update("INSERT INTO room_whiteboards(room_id,id,sequence,elements,files) VALUES (?,?,7,?,?)",
+            room.id, board, mapper.writeValueAsString(listOf(image("old-image", "old-asset"))), mapper.writeValueAsString(files))
+        val prior = body(get(room, actor, after = 0))
+        assertFalse(prior.path("isDelta").asBoolean())
+        assertEquals(mapper.valueToTree<JsonNode>(files), prior.path("files"))
+
+        val saved = save(room, actor, board, listOf(image("copied", "old-asset")))
+        assertEquals(200, saved.response.status, saved.response.contentAsString)
+        val delta = body(get(room, actor, after = 7))
+        assertTrue(delta.path("isDelta").asBoolean())
+        assertEquals("copied", delta.path("elements").single().path("id").asText())
+        assertEquals(mapper.valueToTree<JsonNode>(files), delta.path("files"))
+        assertEquals(2, body(get(room, actor)).path("elements").size())
+        assertEquals("[]", jdbc.queryForObject("SELECT elements FROM room_whiteboards WHERE id=?", String::class.java, board))
+        assertEquals("{}", jdbc.queryForObject("SELECT files FROM room_whiteboards WHERE id=?", String::class.java, board))
     }
 
     @Test fun `legacy element only receipts retain retry identity after image support`() {
@@ -158,7 +194,9 @@ class RoomWhiteboardImagesIntegrationTest(
         val elements = (1..100).map { image("image-$it", "file-$it") + mapOf("isDeleted" to true) }
         val files = (1..100).associate { "file-$it" to file("file-$it") }
         assertEquals(200, save(room, candidate, board, elements, files).response.status)
-        assertEquals(400, save(room, candidate, board, listOf(image("overflow", "new")), mapOf("new" to file("new"))).response.status)
+        val overflow = save(room, candidate, board, listOf(image("overflow", "new")), mapOf("new" to file("new")))
+        assertEquals(422, overflow.response.status)
+        assertEquals("WHITEBOARD_SCENE_LIMIT", body(overflow).path("code").asText())
         assertEquals(100, body(get(room, candidate)).path("files").size())
         assertEquals(1, body(get(room, candidate)).path("sequence").asInt())
     }
@@ -175,10 +213,11 @@ class RoomWhiteboardImagesIntegrationTest(
         val state = messages(result).last { it.path("type").asText() == "state_sync" }.path("payload")
         return Connection(session, state.path("eventToken").asText(), result)
     }
-    private fun get(room: Room, actor: Connection, taskId: String? = null, knownFileIds: String? = null) = mvc.get("/api/rooms/${room.inviteCode}/whiteboard") {
+    private fun get(room: Room, actor: Connection, taskId: String? = null, knownFileIds: String? = null, after: Long? = null) = mvc.get("/api/rooms/${room.inviteCode}/whiteboard") {
         param("sessionId", actor.session); header("X-Room-Event-Token", actor.token)
         taskId?.let { param("taskId", it) }
         knownFileIds?.let { param("knownFileIds", it) }
+        after?.let { param("afterSequence", it.toString()) }
     }.andReturn()
     private fun save(room: Room, actor: Connection, board: String, elements: List<Map<String, Any?>>, files: Map<String, Map<String, Any?>>? = null, operation: String = UUID.randomUUID().toString(), taskId: String? = null) = mvc.post("/api/rooms/${room.inviteCode}/whiteboard/changes") {
         param("sessionId", actor.session); header("X-Room-Event-Token", actor.token)

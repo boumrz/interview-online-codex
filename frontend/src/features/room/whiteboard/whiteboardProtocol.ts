@@ -9,6 +9,7 @@ const supportedTypes = new Set(["freedraw", "rectangle", "diamond", "ellipse", "
 export const MAX_WHITEBOARD_FILE_BYTES = 5 * 1024 * 1024;
 export const MAX_WHITEBOARD_FILES_BYTES = 20 * 1024 * 1024;
 export const MAX_WHITEBOARD_FILES = 100;
+const MAX_STORED_WHITEBOARD_ELEMENTS = 25_000;
 function invalid(): never { throw new Error("Некорректный документ доски"); }
 function record(input: unknown): input is Record<string, unknown> { return typeof input === "object" && input !== null && !Array.isArray(input); }
 function id(input: unknown): string { return typeof input === "string" && input.length > 0 && input.length <= 255 ? input : invalid(); }
@@ -89,7 +90,8 @@ export function parseFiles(input: unknown): WhiteboardFiles {
 
 /** knownFiles must come from a validated snapshot of this same board/task. */
 export function parseSnapshot(input: unknown, knownFiles: WhiteboardFiles = {}): WhiteboardSnapshot {
-  if (!record(input) || typeof input.canEdit !== "boolean" || !Array.isArray(input.elements) || input.elements.length > 5000) invalid();
+  if (!record(input) || typeof input.canEdit !== "boolean" || (input.isDelta !== undefined && typeof input.isDelta !== "boolean")
+    || !Array.isArray(input.elements) || input.elements.length > MAX_STORED_WHITEBOARD_ELEMENTS) invalid();
   const elements = input.elements.map(parseElement);
   const received = parseFiles(input.files);
   for (const [id, file] of Object.entries(received)) {

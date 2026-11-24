@@ -84,6 +84,115 @@ class RoomDiagramIntegrationTest(
         assertEquals(id, body(get(room)).path("diagramId").asText())
     }
 
+    @Test fun `patch only writes recover as compact deltas and old readers get a durable snapshot`() {
+        val room = room()
+        val owner = stream(room, true)
+        val candidate = stream(room, false)
+        val id = body(get(room)).path("diagramId").asText()
+        assertEquals(200, change(room, owner, id, UUID.randomUUID().toString(), 0, XML).response.status)
+
+        val first = UUID.randomUUID().toString()
+        val firstPatch = renameCell("Primary service")
+        val firstResult = change(room, candidate, id, first, 1, null, firstPatch)
+        assertEquals(200, firstResult.response.status, firstResult.response.contentAsString)
+        assertEquals(2L, body(firstResult).path("sequence").asLong())
+        assertFalse(body(firstResult).has("xml"))
+
+        val second = UUID.randomUUID().toString()
+        val stale = change(room, owner, id, second, 1, null, renameCell("Final service"))
+        assertEquals(409, stale.response.status)
+        assertEquals(2L, body(stale).path("currentRevision").asLong())
+        assertEquals(200, change(room, owner, id, second, 2, null, renameCell("Final service")).response.status)
+        val retry = body(change(room, candidate, id, first, 1, null, firstPatch))
+        assertEquals(2L, retry.path("sequence").asLong())
+        assertFalse(retry.has("xml"))
+        assertEquals(409, change(room, candidate, id, first, 1, null, renameCell("Different intent")).response.status)
+
+        val delta = body(get(room, candidate, after = 1, delta = true))
+        assertTrue(delta.path("taskId").isNull)
+        assertFalse(delta.path("requiresSnapshot").asBoolean())
+        assertFalse(delta.has("xml"))
+        assertEquals(3L, delta.path("sequence").asLong())
+        assertEquals(listOf(first, second), delta.path("operations").map { it.path("operationId").asText() })
+        assertTrue(delta.path("operations").all { it.has("patch") && !it.has("xml") })
+        assertEquals(mapper.valueToTree<JsonNode>(firstPatch), delta.path("operations")[0].path("patch"))
+        val unchanged = body(get(room, candidate, after = 3, delta = true))
+        assertFalse(unchanged.has("xml"))
+        assertTrue(unchanged.path("operations").isEmpty)
+
+        val full = body(get(room))
+        assertTrue(full.path("xml").asText().contains("Final service"))
+        for (recovery in listOf(body(get(room, after = 1)), body(get(room, after = 0, delta = true)))) {
+            assertTrue(recovery.path("requiresSnapshot").asBoolean())
+            assertTrue(recovery.path("operations").isEmpty)
+            assertEquals(full.path("xml"), recovery.path("xml"))
+        }
+        assertEquals(409, get(room, candidate, after = 4, delta = true).response.status)
+        assertEquals(3, jdbc.queryForObject("SELECT count(*) FROM room_diagram_operations WHERE diagram_id=?", Int::class.java, id))
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM room_keystroke_events WHERE room_id=? AND event_kind='diagram_edit'", Int::class.java, room.id))
+    }
+
+    @Test fun `finished candidate cannot use deltas to change a diagram`() {
+        val room = room()
+        val candidate = stream(room, false)
+        val owner = stream(room, true)
+        val id = body(get(room)).path("diagramId").asText()
+        assertEquals(200, change(room, owner, id, UUID.randomUUID().toString(), 0, XML).response.status)
+        jdbc.update("UPDATE rooms SET status='finished',finished_at=CURRENT_TIMESTAMP WHERE id=?", room.id)
+        val denied = change(room, candidate, id, UUID.randomUUID().toString(), 1, null, renameCell("Hidden"))
+        assertEquals(403, denied.response.status)
+        val delta = body(get(room, candidate, after = 1, delta = true))
+        assertFalse(delta.path("canEdit").asBoolean())
+        assertTrue(delta.path("operations").isEmpty)
+        assertFalse(delta.has("xml"))
+        assertEquals(1L, delta.path("sequence").asLong())
+        assertEquals(XML, body(get(room)).path("xml").asText())
+    }
+
+    @Test fun `old delta payload is pruned while operation identity and canonical snapshot remain durable`() {
+        val room = room()
+        val owner = stream(room, true)
+        val id = body(get(room)).path("diagramId").asText()
+        val initial = UUID.randomUUID().toString()
+        assertEquals(200, change(room, owner, id, initial, 0, XML).response.status)
+
+        val first = UUID.randomUUID().toString()
+        assertEquals(200, change(room, owner, id, first, 1, null, renameCell("First")).response.status)
+        for (base in 2L..130L) {
+            assertEquals(200, change(room, owner, id, UUID.randomUUID().toString(), base, null, renameCell("Step $base")).response.status)
+        }
+
+        val recent = body(get(room, after = 129, delta = true))
+        assertFalse(recent.has("xml"))
+        assertEquals(listOf(130L, 131L), recent.path("operations").map { it.path("sequence").asLong() })
+        val gap = body(get(room, after = 1, delta = true))
+        assertTrue(gap.path("requiresSnapshot").asBoolean())
+        assertTrue(gap.path("operations").isEmpty)
+        assertTrue(gap.path("xml").asText().contains("Step 130"))
+        val replay = body(change(room, owner, id, first, 1, null, renameCell("First")))
+        assertEquals(2L, replay.path("sequence").asLong())
+        assertFalse(replay.has("patch"))
+        assertFalse(replay.has("xml"))
+        assertEquals(131L, body(get(room)).path("sequence").asLong())
+    }
+
+    @Test fun `patch input that would exceed the resulting document quota is atomic`() {
+        val room = room()
+        val owner = stream(room, true)
+        val id = body(get(room)).path("diagramId").asText()
+        val baseline = diagramOfBytes(8_000_000)
+        assertEquals(200, change(room, owner, id, UUID.randomUUID().toString(), 0, baseline).response.status)
+        val cell = mapOf("id" to "inserted-text", "parent" to "1", "vertex" to 1, "value" to "X".repeat(1024))
+        val patch = mapOf("u" to mapOf("room-diagram" to mapOf("cells" to mapOf("i" to listOf(cell)))))
+        val rejected = change(room, owner, id, UUID.randomUUID().toString(), 1, null, patch)
+        assertEquals(422, rejected.response.status)
+        assertEquals("DIAGRAM_SCENE_LIMIT", body(rejected).path("code").asText())
+        val saved = body(get(room))
+        assertEquals(1L, saved.path("sequence").asLong())
+        assertEquals(baseline, saved.path("xml").asText())
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM room_diagram_operations WHERE diagram_id=?", Int::class.java, id))
+    }
+
     @Test fun `only a committed candidate graph change appends one generic manager-only activity record`() {
         val room = room()
         val candidate = stream(room, false)
@@ -252,6 +361,23 @@ class RoomDiagramIntegrationTest(
         assertEquals(1L, body(get(room)).path("sequence").asLong())
     }
 
+
+    @Test fun `a stale connection proof denies access and preserves the draft for retry with the renewed stream`() {
+        val room = room()
+        val previous = stream(room, false)
+        val renewed = stream(room, false, sessionId = previous.sessionId)
+        assertTrue(previous.eventToken != renewed.eventToken)
+        val id = body(get(room)).path("diagramId").asText()
+        val operation = UUID.randomUUID().toString()
+        for (result in listOf(get(room, previous), change(room, previous, id, operation, 0, XML))) {
+            assertEquals(403, result.response.status)
+            assertEquals("ROOM_EVENT_CAPABILITY_STALE", body(result).path("code").asText())
+        }
+        assertEquals(0L, body(get(room)).path("sequence").asLong())
+        assertEquals(200, change(room, renewed, id, operation, 0, XML).response.status)
+        assertEquals(1L, body(get(room)).path("sequence").asLong())
+    }
+
     @Test fun `document and live session identities cannot cross room boundaries`() {
         val room = room(); val other = room(); val candidate = stream(room, false)
         val id = body(get(room)).path("diagramId").asText()
@@ -287,16 +413,132 @@ class RoomDiagramIntegrationTest(
         assertEquals(410, get(room).response.status)
     }
 
-    @Test fun `invalid XML and excessive payloads preserve prior document`() {
+    @Test fun `invalid XML preserves prior document`() {
         val room = room(); val candidate = stream(room, false)
         val id = body(get(room)).path("diagramId").asText()
         assertEquals(200, change(room, candidate, id, UUID.randomUUID().toString(), 0, XML).response.status)
         listOf("not xml", "<!DOCTYPE x [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><mxGraphModel>&e;</mxGraphModel>", "<html><script>alert(1)</script></html>",
-            "<mxfile><diagram id=\"room-diagram\">compressed-base64</diagram></mxfile>", "<mxGraphModel/>", "x".repeat(2_000_001)).forEach { xml ->
+            "<mxfile><diagram id=\"room-diagram\">compressed-base64</diagram></mxfile>", "<mxGraphModel/>").forEach { xml ->
             assertEquals(400, change(room, candidate, id, UUID.randomUUID().toString(), 1, xml).response.status)
         }
         assertEquals(XML, body(get(room)).path("xml").asText())
         assertEquals(1L, body(get(room)).path("sequence").asLong())
+    }
+
+    @Test fun `large diagram accepts edits from two editor sessions and reports its byte boundary atomically`() {
+        val room = room()
+        val owner = stream(room, true)
+        val candidate = stream(room, false)
+        val id = body(get(room)).path("diagramId").asText()
+        val large = diagramOfBytes(8_000_000)
+        val relabelled = large.replace("service-a", "service-b")
+        assertEquals(200, change(room, owner, id, UUID.randomUUID().toString(), 0, large).response.status)
+        val secondId = UUID.randomUUID().toString()
+        assertEquals(200, change(room, candidate, id, secondId, 1, relabelled).response.status)
+
+        val rejected = change(room, candidate, id, UUID.randomUUID().toString(), 2, relabelled + " ")
+        assertEquals(422, rejected.response.status)
+        assertEquals("DIAGRAM_SCENE_LIMIT", body(rejected).path("code").asText())
+
+        val latest = body(get(room))
+        assertFalse(latest.path("requiresSnapshot").asBoolean())
+        assertEquals(2L, latest.path("sequence").asLong())
+        assertTrue(relabelled == latest.path("xml").asText())
+        val peerRecovery = body(get(room, owner, after = 1))
+        assertFalse(peerRecovery.path("requiresSnapshot").asBoolean())
+        assertEquals(1, peerRecovery.path("operations").size())
+        assertEquals(secondId, peerRecovery.path("operations")[0].path("operationId").asText())
+        assertTrue(relabelled == peerRecovery.path("operations")[0].path("xml").asText())
+        assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM room_diagram_operations WHERE diagram_id=?", Int::class.java, id))
+    }
+
+    @Test fun `large native diagrams can remove more than the previous cell limit and make room for further edits`() {
+        val room = room()
+        val candidate = stream(room, false)
+        val id = body(get(room)).path("diagramId").asText()
+        val added = (3 until 20_000).map { "cell-$it" }
+        val cells = added.joinToString("") { """<mxCell id="$it" vertex="1" parent="1"><mxGeometry as="geometry"/></mxCell>""" }
+        val large = XML.replace("</root>", "$cells</root>")
+        assertEquals(200, change(room, candidate, id, UUID.randomUUID().toString(), 0, large).response.status)
+
+        val overflow = large.replace("</root>", """<mxCell id="extra" parent="1"/></root>""")
+        val rejected = change(room, candidate, id, UUID.randomUUID().toString(), 1, overflow)
+        assertEquals(422, rejected.response.status)
+        assertEquals("DIAGRAM_SCENE_LIMIT", body(rejected).path("code").asText())
+        assertEquals(1L, body(get(room)).path("sequence").asLong())
+
+        val remove = mapOf("u" to mapOf("room-diagram" to mapOf("cells" to mapOf("r" to added))))
+        assertEquals(200, change(room, candidate, id, UUID.randomUUID().toString(), 1, XML, remove).response.status)
+        assertEquals(200, change(room, candidate, id, UUID.randomUUID().toString(), 2, XML.replace("API", "New label")).response.status)
+        assertEquals(3L, body(get(room)).path("sequence").asLong())
+    }
+
+
+    @Test fun `large native patches reach their own byte boundary without replacing the saved diagram`() {
+        val room = room()
+        val candidate = stream(room, false)
+        val id = body(get(room)).path("diagramId").asText()
+        fun patch(value: String) = mapOf("u" to mapOf("room-diagram" to mapOf("cells" to mapOf(
+            "u" to mapOf("service-a" to mapOf("value" to value)),
+        ))))
+        val label = "a".repeat(2_000_000 - mapper.writeValueAsBytes(patch("")).size)
+        val saved = XML.replace("API", label)
+        assertEquals(200, change(room, candidate, id, UUID.randomUUID().toString(), 0, saved, patch(label)).response.status)
+
+        val rejected = change(room, candidate, id, UUID.randomUUID().toString(), 1, XML.replace("API", "${label}a"), patch("${label}a"))
+        assertEquals(422, rejected.response.status)
+        assertEquals("DIAGRAM_CHANGE_LIMIT", body(rejected).path("code").asText())
+        val confirmed = body(get(room))
+        assertEquals(1L, confirmed.path("sequence").asLong())
+        assertTrue(saved == confirmed.path("xml").asText())
+    }
+
+    @Test fun `many ordinary pencil strokes use the larger scene budget and keep their own validation`() {
+        val room = room()
+        val candidate = stream(room, false)
+        val id = body(get(room)).path("diagramId").asText()
+        val lines = (0 until 80).joinToString("") { """<line x="$it" y="${it % 10}"/>""" }
+        val pencil = """<shape name="Freehand" w="100" h="100"><foreground><path><move x="0" y="0"/>$lines</path><stroke/></foreground></shape>"""
+        val encoded = stencil(pencil)
+        val inflatedBytes = URLEncoder.encode(pencil, StandardCharsets.UTF_8).replace("+", "%20").length
+        val count = 16_000_000 / inflatedBytes
+        fun stroke(index: Int) = """<mxCell id="pencil-$index" parent="1" vertex="1" style="shape=stencil($encoded);"/>"""
+        val strokes = (0 until count).joinToString("") { stroke(it) }
+        val saved = XML.replace("</root>", "$strokes</root>")
+        assertEquals(200, change(room, candidate, id, UUID.randomUUID().toString(), 0, saved).response.status)
+
+        val overflow = saved.replace("</root>", "${stroke(count)}</root>")
+        val rejected = change(room, candidate, id, UUID.randomUUID().toString(), 1, overflow)
+        assertEquals(422, rejected.response.status)
+        assertEquals("DIAGRAM_SCENE_LIMIT", body(rejected).path("code").asText())
+        assertEquals(1L, body(get(room)).path("sequence").asLong())
+    }
+
+    @Test fun `old large operations fall back to the latest snapshot without losing durable receipts`() {
+        val room = room()
+        val owner = stream(room, true)
+        val id = body(get(room)).path("diagramId").asText()
+        val ids = List(4) { UUID.randomUUID().toString() }
+        val large = diagramOfBytes(7_000_000)
+        for ((index, operation) in ids.withIndex()) {
+            val xml = large.replace("service-a", "service-${index + 1}")
+            assertEquals(200, change(room, owner, id, operation, index.toLong(), xml).response.status)
+        }
+
+        val retained = jdbc.queryForObject(
+            "SELECT sum(octet_length(xml) + COALESCE(octet_length(patch), 0)) FROM room_diagram_operations WHERE diagram_id=?",
+            Long::class.java,
+            id,
+        )!!
+        assertTrue(retained <= 24_000_000)
+        val recovered = body(get(room, after = 0))
+        assertTrue(recovered.path("requiresSnapshot").asBoolean())
+        assertTrue(recovered.path("operations").isEmpty)
+        assertTrue(recovered.path("xml").asText().contains("service-4"))
+        val retry = body(change(room, owner, id, ids.first(), 0, large.replace("service-a", "service-1")))
+        assertEquals(1L, retry.path("sequence").asLong())
+        assertFalse(retry.has("xml"))
+        assertEquals(4L, body(get(room)).path("sequence").asLong())
     }
 
     @Test fun `malformed native patches and inserted page payloads never enter the durable journal`() {
@@ -420,8 +662,12 @@ class RoomDiagramIntegrationTest(
     private fun room(): Room = rooms.saveAndFlush(Room(title = "Diagram integration", inviteCode = "diagram-${UUID.randomUUID()}",
         ownerSessionToken = "owner-${UUID.randomUUID()}", interviewerSessionToken = "interviewer-${UUID.randomUUID()}", code = "original-code"))
     private data class Connection(val sessionId: String, val eventToken: String, val result: MvcResult)
-    private fun stream(room: Room, owner: Boolean, account: HrTestAccount? = null): Connection {
-        val sessionId = "diagram-${UUID.randomUUID()}"
+    private fun stream(
+        room: Room,
+        owner: Boolean,
+        account: HrTestAccount? = null,
+        sessionId: String = "diagram-${UUID.randomUUID()}",
+    ): Connection {
         val result = mvc.get("/api/realtime/rooms/${room.inviteCode}/stream") {
             param("sessionId", sessionId); param("displayName", if (owner) "Owner" else "Candidate")
             if (owner) param("ownerToken", room.ownerSessionToken)
@@ -430,19 +676,33 @@ class RoomDiagramIntegrationTest(
         assertEquals(200, result.response.status)
         return Connection(sessionId, state(result).path("eventToken").asText(), result)
     }
-    private fun get(room: Room, connection: Connection? = null, after: Long? = null, taskId: String? = null): MvcResult = mvc.get("/api/rooms/${room.inviteCode}/diagram") {
+    private fun get(room: Room, connection: Connection? = null, after: Long? = null, taskId: String? = null, delta: Boolean = false): MvcResult = mvc.get("/api/rooms/${room.inviteCode}/diagram") {
         connection?.let { param("sessionId", it.sessionId); header("X-Room-Event-Token", it.eventToken) }
         after?.let { param("afterSequence", it.toString()) }
+        if (delta) param("delta", "true")
         taskId?.let { param("taskId", it) }
     }.andReturn()
-    private fun change(room: Room, connection: Connection, id: String, operationId: String, base: Long, xml: String,
+    private fun change(room: Room, connection: Connection, id: String, operationId: String, base: Long, xml: String?,
         patch: Any? = mapOf("u" to mapOf("room-diagram" to mapOf("name" to "Diagram"))), taskId: String? = null): MvcResult = mvc.post("/api/rooms/${room.inviteCode}/diagram/changes") {
         param("sessionId", connection.sessionId); header("X-Room-Event-Token", connection.eventToken)
         taskId?.let { param("taskId", it) }
         contentType = MediaType.APPLICATION_JSON
-        content = mapper.writeValueAsString(mapOf("diagramId" to id, "operationId" to operationId, "baseSequence" to base, "xml" to xml,
-            "patch" to patch))
+        content = mapper.writeValueAsString(buildMap {
+            put("diagramId", id); put("operationId", operationId); put("baseSequence", base); put("patch", patch)
+            xml?.let { put("xml", it) }
+        })
     }.andReturn()
+
+    private fun renameCell(value: String) =
+        mapOf("u" to mapOf("room-diagram" to mapOf("cells" to mapOf("u" to mapOf("service-a" to mapOf("value" to value))))))
+
+    private fun diagramOfBytes(size: Int): String {
+        val empty = XML.replace("API", "")
+        val padding = size - empty.toByteArray(StandardCharsets.UTF_8).size
+        val label = "я".repeat(padding / 2) + "x".repeat(padding % 2)
+        return XML.replace("API", label)
+    }
+
     private fun stencil(xml: String): String {
         val input = URLEncoder.encode(xml, StandardCharsets.UTF_8).replace("+", "%20").toByteArray(StandardCharsets.UTF_8)
         val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)

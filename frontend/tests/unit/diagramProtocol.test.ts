@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createDiagramQueue, parseDiagramDocument, parseDiagramOperation, buildDiagramOrderPatch, readDrawioChecksum } from "../../src/features/room/diagram/diagramProtocol.ts";
+import { createDiagramQueue, parseDiagramDocument, parseDiagramOperation, buildDiagramOrderPatch, diagramInsertOrderPatch, readDrawioChecksum } from "../../src/features/room/diagram/diagramProtocol.ts";
 
 const diagramId = "7f8284e9-77f0-4e27-b3b7-3e0bea9f282c";
 const operationId = "cc4eb4e9-fcc9-4975-8a24-4ea0394f8375";
@@ -30,9 +30,9 @@ test("acknowledgement removes only the accepted head and preserves the next loca
   queue.enqueue({ operationId: "first", patch: { u: { first: {} } } });
   queue.enqueue({ operationId: "second", patch: { u: { second: {} } } });
   assert.equal(queue.acknowledge("late-or-foreign"), false);
-  assert.equal(queue.peek()?.operationId, "first");
+  assert.equal(queue.nextBatch(() => "unused")?.operationId, "first");
   assert.equal(queue.acknowledge("first"), true);
-  assert.equal(queue.peek()?.operationId, "second");
+  assert.equal(queue.nextBatch(() => "unused")?.operationId, "second");
   assert.equal(queue.size, 1);
 });
 
@@ -41,10 +41,49 @@ test("duplicate local identity is retained once and revocation clears and fences
   const operation = { operationId: "same", patch: { u: { first: {} } } };
   queue.enqueue(operation); queue.enqueue(operation);
   assert.equal(queue.size, 1);
+  assert.equal(queue.nextBatch(() => "unused")?.operationId, "same");
   queue.revoke();
-  assert.equal(queue.peek(), undefined);
+  assert.equal(queue.nextBatch(() => "unused"), undefined);
   assert.equal(queue.acknowledge("same"), false);
   assert.equal(queue.enqueue(operation), false);
+  assert.equal(queue.size, 0);
+});
+
+test("a definite rejection holds the draft until a correction and then batches a fresh attempt", () => {
+  const queue = createDiagramQueue();
+  const first = { operationId: "first", patch: { u: { first: {} } } };
+  const correction = { operationId: "correction", patch: { u: { correction: {} } } };
+  queue.enqueue(first);
+  assert.deepEqual(queue.nextBatch(() => "unused"), { operationId: "first", changes: [first] });
+  assert.equal(queue.reject("stale-operation"), false);
+  assert.equal(queue.reject("first"), true);
+  assert.deepEqual(queue.changes, [first]);
+  assert.equal(queue.nextBatch(() => "unused"), undefined, "unchanged refused work does not loop");
+  queue.enqueue(correction);
+  const attempt = queue.nextBatch(() => "combined");
+  assert.deepEqual(attempt, { operationId: "combined", changes: [first, correction] });
+  const later = { operationId: "later", patch: { u: { later: {} } } };
+  queue.enqueue(later);
+  assert.equal(queue.nextBatch(() => "unused"), attempt, "an unconfirmed send remains immutable");
+  assert.equal(queue.acknowledge("combined"), true);
+  assert.deepEqual(queue.changes, [later]);
+  assert.deepEqual(queue.nextBatch(() => "unused"), { operationId: "later", changes: [later] });
+});
+
+test("each explicit retry after a rejection gets a fresh identity and an unchanged rejection stays held", () => {
+  const queue = createDiagramQueue();
+  const draft = { operationId: "draft", patch: { u: { first: {} } } };
+  queue.enqueue(draft);
+  assert.equal(queue.nextBatch(() => "unused")?.operationId, "draft");
+  assert.equal(queue.reject("draft"), true);
+  queue.retry();
+  assert.deepEqual(queue.nextBatch(() => "retry"), { operationId: "retry", changes: [draft] });
+  assert.equal(queue.reject("retry"), true);
+  assert.equal(queue.nextBatch(() => "unused"), undefined);
+  assert.deepEqual(queue.changes, [draft]);
+  queue.revoke();
+  queue.retry();
+  assert.equal(queue.nextBatch(() => "unused"), undefined);
   assert.equal(queue.size, 0);
 });
 
@@ -72,4 +111,30 @@ test("normalizes actual native signed integer checksums including zero", () => {
   for (const checksum of [277012328, -1161370145, 0]) assert.equal(readDrawioChecksum(checksum), String(checksum));
   assert.equal(readDrawioChecksum("-1161370145"), "-1161370145");
   for (const invalid of [null, undefined, false, NaN, Infinity, 1.25, {}, ""]) assert.throws(() => readDrawioChecksum(invalid), /согласованность/);
+});
+
+
+test("reads contiguous diagram operations and empty permission refreshes without XML", () => {
+  const patch = { u: { "room-diagram": { cells: { r: ["deleted"] } } } };
+  const operation = { diagramId, sequence: 2, operationId, sessionId: "peer", patch };
+  const { xml: ignored, ...metadata } = document();
+  assert.equal(typeof ignored, "string");
+  const delta = parseDiagramDocument({ ...metadata, sequence: 2, operations: [operation], requiresSnapshot: false });
+  assert.equal(delta.xml, null);
+  assert.deepEqual(delta.operations[0]?.patch, patch);
+  assert.equal(parseDiagramDocument({ ...metadata, operations: [], requiresSnapshot: false }).xml, null);
+  assert.throws(() => parseDiagramDocument({ ...metadata, operations: [], requiresSnapshot: true }), /Некорректный/);
+  assert.throws(() => parseDiagramDocument({ ...metadata, sequence: 2, operations: [{ ...operation, patch: undefined }], requiresSnapshot: false }), /Некорректный/);
+});
+
+
+test("replays native insert placement for local cells already present during a rebase", () => {
+  const patch = { u: { "room-diagram": { cells: { i: [
+    { id: "new", parent: "1", previous: "anchor", vertex: 1 },
+    { id: "first-child", parent: "new", vertex: 1 },
+  ] } } } };
+  assert.deepEqual(diagramInsertOrderPatch(patch), { u: { "room-diagram": { cells: { u: {
+    new: { parent: "1", previous: "anchor" }, "first-child": { parent: "new", previous: "" },
+  } } } } });
+  assert.equal(diagramInsertOrderPatch({ u: { "room-diagram": { cells: { r: ["gone"] } } } }), undefined);
 });

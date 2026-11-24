@@ -13,12 +13,12 @@ import { trackClientError } from "../../../services/analytics";
 
 const WhiteboardCanvas = lazy(() => import("./WhiteboardCanvas"));
 export type RoomWhiteboardPanelProps = WhiteboardConnection & { active: boolean; refreshSignal: number; drawingColor?: string | null };
-const initialState: WhiteboardState = { loaded: false, editable: false, message: "Подготавливаем доску…", error: false, canDiscard: false, accessDenied: false, pending: 0 };
+const initialState: WhiteboardState = { loaded: false, editable: false, message: "Подготавливаем доску…", error: false, canDiscard: false, canExportDraft: false, accessDenied: false, pending: 0 };
 
-function download(blob: Blob, extension: string) {
+function download(blob: Blob, extension: string, filename = "interview-whiteboard") {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
-  anchor.href = url; anchor.download = `interview-whiteboard.${extension}`;
+  anchor.href = url; anchor.download = `${filename}.${extension}`;
   document.body.append(anchor); anchor.click(); anchor.remove();
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
@@ -44,7 +44,7 @@ function MountedWhiteboardPanel(props: RoomWhiteboardPanelProps & TaskCanvasLife
 
   useEffect(() => {
     if (!canvas) return;
-    const controller = createWhiteboardSession({ current: () => current.current, onState: setState, onScene: (snapshot, replaceLocal) => canvas.applyScene(snapshot, replaceLocal) });
+    const controller = createWhiteboardSession({ current: () => current.current, onState: setState, onScene: (snapshot, replaceLocal, delta) => canvas.applyScene(delta ?? snapshot, replaceLocal, delta !== undefined) });
     session.current = controller;
     controller.refresh();
     return () => { controller.destroy(); if (session.current === controller) session.current = null; };
@@ -79,6 +79,17 @@ function MountedWhiteboardPanel(props: RoomWhiteboardPanelProps & TaskCanvasLife
     finally { setExporting(false); }
   };
 
+  const exportDraft = () => {
+    if (!canExport || !canvas || !session.current?.canExportDraft()) return;
+    setExportError(null);
+    try {
+      download(canvas.exportDraft(), "excalidraw", "interview-whiteboard-draft");
+    } catch {
+      trackClientError("whiteboard_export", "export_failure");
+      setExportError("Не удалось подготовить файл черновика. Повторите экспорт.");
+    }
+  };
+
   return <section ref={panelRef} hidden={props.retiring} data-canvas-task-id={props.taskId ?? ""} aria-label="Доска интервью" aria-hidden={!props.active} data-whiteboard-expanded={expanded ? "true" : "false"} data-learning-canvas-expanded={expanded ? "true" : undefined} className={`${styles.panel} ${expanded ? styles.expanded : ""}`}>
     <RoomCanvasToolbar expanded={expanded} onToggleExpanded={toggleExpanded}
       color={drawingColor}
@@ -86,7 +97,8 @@ function MountedWhiteboardPanel(props: RoomWhiteboardPanelProps & TaskCanvasLife
         ? () => canvas.setDrawingColor(drawingColor) : undefined}
       nativeFormat="excalidraw" canDownload={canExport} onDownload={exportSnapshot}
       status={exportError ?? state.message} error={state.error || !!exportError}>
-      {state.error && !state.canDiscard && !state.accessDenied && <Button onClick={() => session.current?.retry()}>Повторить</Button>}
+      {state.error && !state.accessDenied && <Button onClick={() => { canvas?.flushLocalChanges(); session.current?.retry(); }}>Повторить</Button>}
+      {state.canDiscard && state.editable && !props.readOnly && <Button disabled={!canExport || !state.canExportDraft} onClick={exportDraft}>Скачать черновик</Button>}
       {state.canDiscard && <Button onClick={() => setConfirmDiscard(true)}>Вернуться к сохранённой доске</Button>}
     </RoomCanvasToolbar>
     <div className={styles.body} data-learning-anchor="room-whiteboard-view">

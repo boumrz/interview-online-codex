@@ -72,6 +72,60 @@ class RoomWhiteboardIntegrationTest(
         assertEquals("original-code", jdbc.queryForObject("SELECT code FROM rooms WHERE id=?", String::class.java, room.id))
     }
 
+    @Test fun `whiteboard deltas contain the latest changed IDs and preserve corrections tombstones and legacy full reads`() {
+        val room = room()
+        val first = stream(room)
+        val second = stream(room)
+        val id = boardId(room)
+        assertEquals(200, change(room, first, id, listOf(stroke("unchanged"), stroke("erased"))).response.status)
+        assertEquals(200, change(room, first, id, listOf(stroke("erased", version = 2, x = 21)), base = 1).response.status)
+        assertEquals(200, change(room, second, id, listOf(stroke("new"), stroke("erased", version = 3, deleted = true)), base = 1).response.status)
+        assertEquals(200, change(room, first, id, listOf(stroke("erased", version = 2, x = 21)), base = 1).response.status)
+
+        val response = get(room, first, after = 1)
+        assertEquals(200, response.response.status)
+        val delta = body(response)
+        assertTrue(delta.path("isDelta").asBoolean())
+        assertEquals(3L, delta.path("sequence").asLong())
+        assertEquals(id, delta.path("boardId").asText())
+        assertTrue(delta.path("canEdit").asBoolean())
+        val changed = delta.path("elements").associateBy { it.path("id").asText() }
+        assertEquals(setOf("erased", "new"), changed.keys)
+        assertTrue(changed.getValue("erased").path("isDeleted").asBoolean())
+        assertEquals(3, changed.getValue("erased").path("version").asInt())
+        val settled = body(get(room, second, after = 3))
+        assertTrue(settled.path("isDelta").asBoolean())
+        assertTrue(settled.path("elements").isEmpty)
+        assertFalse(body(get(room)).path("isDelta").asBoolean())
+        assertEquals(listOf("unchanged", "erased", "new"), body(get(room)).path("elements").map { it.path("id").asText() })
+        assertEquals(400, get(room, first, after = -1).response.status)
+        val future = get(room, second, after = 4)
+        assertEquals(409, future.response.status)
+        assertEquals("WHITEBOARD_VERSION_CONFLICT", body(future).path("code").asText())
+        assertEquals(3L, body(future).path("currentRevision").asLong())
+        assertEquals(403, get(room, first.copy(eventToken = "not-valid"), after = 1).response.status)
+    }
+
+    @Test fun `the first winning edit to a legacy snapshot preserves the scene and starts delta storage`() {
+        val room = room()
+        val actor = stream(room)
+        val id = boardId(room)
+        val prior = listOf(stroke("prior"), stroke("historical-tombstone", deleted = true))
+        saveFixture(room, id, prior, sequence = 7)
+        val legacy = body(get(room, actor, after = 3))
+        assertFalse(legacy.path("isDelta").asBoolean())
+        assertEquals(mapper.valueToTree<JsonNode>(prior), legacy.path("elements"))
+
+        val changed = stroke("new")
+        val result = change(room, actor, id, listOf(changed), base = 7)
+        assertEquals(200, result.response.status, result.response.contentAsString)
+        val delta = body(get(room, actor, after = 7))
+        assertTrue(delta.path("isDelta").asBoolean())
+        assertEquals(8L, delta.path("sequence").asLong())
+        assertEquals(mapper.valueToTree<JsonNode>(listOf(changed)), delta.path("elements"))
+        assertEquals(mapper.valueToTree<JsonNode>(prior + changed), body(get(room)).path("elements"))
+    }
+
     @Test fun `whiteboard activity records actual candidate scene edits once and excludes receipts metadata and tombstones`() {
         val room = room()
         val candidate = stream(room)
@@ -368,47 +422,117 @@ class RoomWhiteboardIntegrationTest(
         assertEquals(1L, body(get(room)).path("sequence").asLong())
     }
 
-    @Test fun `merged scene enforces element cap across individually valid operations`() {
-        val room = room(); val connection = stream(room); val id = boardId(room)
-        repeat(10) { batch ->
-            val elements = (0 until 500).map { rectangle("r-${batch * 500 + it}") }
-            assertEquals(200, change(room, connection, id, elements).response.status)
-        }
-        assertEquals(400, change(room, connection, id, listOf(rectangle("overflow"))).response.status)
-        val saved = body(get(room))
-        assertEquals(5_000, saved.path("elements").size())
-        assertEquals(10L, saved.path("sequence").asLong())
-        assertEquals(10, jdbc.queryForObject("SELECT count(*) FROM room_whiteboard_operations WHERE room_id=?", Int::class.java, room.id))
+    @Test fun `boards accept drawing beyond the old limit and reuse visible capacity after an erasure`() {
+        val room = room()
+        val connection = stream(room)
+        val id = boardId(room)
+        val elements = (1..20_000).map { rectangle("r-$it") }
+        saveFixture(room, id, elements.take(5_000))
+        val pastOldLimit = change(room, connection, id, listOf(rectangle("r-5001")), base = 1)
+        assertEquals(200, pastOldLimit.response.status)
+        assertEquals(5_001, body(get(room)).path("elements").size())
+
+        val fullRoom = room()
+        val fullConnection = stream(fullRoom)
+        val fullId = boardId(fullRoom)
+        saveFixture(fullRoom, fullId, elements, sequence = 2)
+        val overflow = change(fullRoom, fullConnection, fullId, listOf(rectangle("additional")), base = 2)
+        assertEquals(422, overflow.response.status)
+        assertEquals("WHITEBOARD_SCENE_LIMIT", body(overflow).path("code").asText())
+        assertEquals(2L, body(get(fullRoom)).path("sequence").asLong())
+
+        val erased = elements.first() + mapOf("isDeleted" to true, "version" to 2)
+        val recovered = change(fullRoom, fullConnection, fullId, listOf(erased, rectangle("additional")), base = 2)
+        assertEquals(200, recovered.response.status)
+        assertEquals(422, change(fullRoom, fullConnection, fullId, listOf(rectangle("second-addition")), base = 3).response.status)
+        val saved = body(get(fullRoom))
+        assertEquals(3L, saved.path("sequence").asLong())
+        assertEquals(20_001, saved.path("elements").size())
+        assertTrue(saved.path("elements")[0].path("isDeleted").asBoolean())
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM room_whiteboard_operations WHERE room_id=?", Int::class.java, room.id))
+        assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM room_whiteboard_operations WHERE room_id=?", Int::class.java, fullRoom.id))
     }
 
-    @Test fun `merged scene point budget rejects another valid stroke without changing prior strokes`() {
-        val room = room(); val connection = stream(room); val id = boardId(room)
+    @Test fun `merged scene point budget distinguishes capacity and an erasure frees active points`() {
+        val room = room()
+        val connection = stream(room)
+        val id = boardId(room)
         val points = List(20_000) { listOf(0, 0) }
-        repeat(5) { n ->
-            assertEquals(200, change(room, connection, id, listOf(stroke("s-$n") + mapOf("points" to points, "pressures" to emptyList<Double>(), "simulatePressure" to true))).response.status)
-        }
-        assertEquals(400, change(room, connection, id, listOf(stroke("overflow"))).response.status)
-        assertEquals(5, body(get(room)).path("elements").size())
-        assertEquals(5L, body(get(room)).path("sequence").asLong())
+        val elements = (1..25).map { stroke("stroke-$it") + mapOf("points" to points, "pressures" to emptyList<Double>(), "simulatePressure" to true) }
+        saveFixture(room, id, elements)
+        val overflow = change(room, connection, id, listOf(stroke("additional")), base = 1)
+        assertEquals(422, overflow.response.status)
+        assertEquals("WHITEBOARD_SCENE_LIMIT", body(overflow).path("code").asText())
+        assertEquals(1L, body(get(room)).path("sequence").asLong())
+        val erased = elements.first() + mapOf("isDeleted" to true, "version" to 2)
+        assertEquals(200, change(room, connection, id, listOf(erased, stroke("additional")), base = 1).response.status)
+        assertEquals(26, body(get(room)).path("elements").size())
     }
 
-    @Test fun `merged scene byte budget rejects additional text atomically`() {
-        val room = room(); val connection = stream(room); val id = boardId(room)
+    @Test fun `native stroke fits above the old byte cap and scene cap rejects it atomically`() {
+        val room = room()
+        val connection = stream(room)
+        val id = boardId(room)
         val content = "x".repeat(50_000)
         fun text(id: String) = rectangle(id) + mapOf("type" to "text", "text" to content, "originalText" to content,
             "fontSize" to 24, "fontFamily" to 5, "textAlign" to "left", "verticalAlign" to "top", "autoResize" to true, "lineHeight" to 1.25)
-        repeat(19) { assertEquals(200, change(room, connection, id, listOf(text("t-$it"))).response.status) }
-        assertEquals(400, change(room, connection, id, listOf(text("overflow"))).response.status)
-        assertEquals(19, body(get(room)).path("elements").size())
-        assertEquals(19L, body(get(room)).path("sequence").asLong())
+        val template = text("text-000")
+        val bytesPerEntry = mapper.writeValueAsBytes(template).size + 1
+        val count = (12_000_000 - 1) / bytesPerEntry
+        val elements = (1..count).map { text("text-${it.toString().padStart(3, '0')}") }
+        saveFixture(room, id, elements.take(20))
+        assertTrue(mapper.writeValueAsBytes(elements.take(20)).size > 2_000_000)
+        val incident = stroke("incident") + mapOf(
+            "x" to 7518.07818326894, "y" to 31511.800665846196, "width" to 15.5078125, "height" to 0,
+            "strokeWidth" to 0.6655122646461623, "index" to "bS6", "points" to listOf(listOf(0, 0), listOf(-15.5078125, 0)),
+            "pressures" to listOf(0.5, 0.5),
+        )
+        assertEquals(200, change(room, connection, id, listOf(incident), base = 1, taskId = "").response.status)
+
+        val fullRoom = room()
+        val fullId = boardId(fullRoom)
+        saveFixture(fullRoom, fullId, elements, sequence = 2)
+        val next = text("overflow")
+        assertTrue(mapper.writeValueAsBytes(elements).size <= 12_000_000)
+        assertTrue(mapper.writeValueAsBytes(elements + next).size > 12_000_000)
+        val overflow = change(fullRoom, stream(fullRoom), fullId, listOf(next), base = 2)
+        assertEquals(422, overflow.response.status)
+        assertEquals("WHITEBOARD_SCENE_LIMIT", body(overflow).path("code").asText())
+        assertEquals(2L, jdbc.queryForObject("SELECT sequence FROM room_whiteboards WHERE id=?", Long::class.java, fullId))
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM room_whiteboard_operations WHERE room_id=?", Int::class.java, fullRoom.id))
+    }
+
+    @Test fun `long native gesture persists above the former per operation byte ceiling`() {
+        val room = room()
+        val connection = stream(room)
+        val id = boardId(room)
+        val points = (0 until 20_000).map { index -> listOf(index * 0.02451238368, kotlin.math.sin(index.toDouble()) * 18) }
+        val long = stroke("long") + mapOf("points" to points, "pressures" to List(points.size) { 0.5 })
+        assertTrue(mapper.writeValueAsBytes(long).size > 512_000)
+        val result = change(room, connection, id, listOf(long))
+        assertEquals(200, result.response.status)
+        assertEquals(points.size, body(get(room)).path("elements")[0].path("points").size())
+    }
+
+    @Test fun `stored tombstones remain bounded independently of visible elements`() {
+        val room = room()
+        val id = boardId(room)
+        val deleted = (1..25_000).map { rectangle("r-$it") + ("isDeleted" to true) }
+        saveFixture(room, id, deleted)
+        val response = change(room, stream(room), id, listOf(rectangle("additional")), base = 1)
+        assertEquals(422, response.response.status)
+        assertEquals("WHITEBOARD_SCENE_LIMIT", body(response).path("code").asText())
+        assertEquals(1L, jdbc.queryForObject("SELECT sequence FROM room_whiteboards WHERE id=?", Long::class.java, id))
     }
 
     @Test fun `room deletion cascades board and durable receipts`() {
         val room = room(); val connection = stream(room)
-        assertEquals(200, change(room, connection, boardId(room), listOf(stroke("a"))).response.status)
+        val id = boardId(room)
+        assertEquals(200, change(room, connection, id, listOf(stroke("a"))).response.status)
         rooms.deleteById(room.id!!)
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM room_whiteboards WHERE room_id=?", Int::class.java, room.id))
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM room_whiteboard_operations WHERE room_id=?", Int::class.java, room.id))
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM room_whiteboard_elements WHERE board_id=?", Int::class.java, id))
     }
 
     @Test fun `task boards isolate snapshots receipts and permissions across publication and removal`() {
@@ -501,6 +625,12 @@ class RoomWhiteboardIntegrationTest(
         return id
     }
 
+    private fun saveFixture(room: Room, boardId: String, elements: List<Map<String, Any?>>, sequence: Long = 1) {
+        jdbc.update("""INSERT INTO room_whiteboards(room_id,task_id,id,sequence,elements) VALUES (?,NULL,?,?,?)
+            ON CONFLICT (room_id,task_id) DO UPDATE SET sequence=EXCLUDED.sequence,elements=EXCLUDED.elements""".trimIndent(),
+            room.id, boardId, sequence, mapper.writeValueAsString(elements))
+    }
+
     private fun room(): Room = rooms.saveAndFlush(Room(title = "Whiteboard integration", inviteCode = "board-${UUID.randomUUID()}", ownerSessionToken = "owner-${UUID.randomUUID()}", interviewerSessionToken = "interviewer-${UUID.randomUUID()}", code = "original-code"))
     private data class Connection(val sessionId: String, val eventToken: String, val result: MvcResult)
     private fun stream(room: Room, owner: Boolean = false, account: HrTestAccount? = null, sessionId: String = "board-${UUID.randomUUID()}"): Connection {
@@ -512,8 +642,9 @@ class RoomWhiteboardIntegrationTest(
         assertEquals(200, result.response.status)
         return Connection(sessionId, state(result).path("eventToken").asText(), result)
     }
-    private fun get(room: Room, connection: Connection? = null, sendToken: Boolean = true, authToken: String? = null, taskId: String? = null) = mvc.get("/api/rooms/${room.inviteCode}/whiteboard") {
+    private fun get(room: Room, connection: Connection? = null, sendToken: Boolean = true, authToken: String? = null, taskId: String? = null, after: Long? = null) = mvc.get("/api/rooms/${room.inviteCode}/whiteboard") {
         taskId?.let { param("taskId", it) }
+        after?.let { param("afterSequence", it.toString()) }
         connection?.let { param("sessionId", it.sessionId); if (sendToken) header("X-Room-Event-Token", it.eventToken) }
         authToken?.let { header("Authorization", "Bearer $it") }
     }.andReturn()

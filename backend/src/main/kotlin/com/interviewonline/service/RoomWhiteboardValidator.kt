@@ -19,12 +19,12 @@ class RoomWhiteboardValidator(private val mapper: ObjectMapper) {
         val operationId = uuid(body.path("operationId"))
         val base = integer(body.path("baseSequence"), 0, MAX_SAFE_INTEGER)
         val elements = body.path("elements")
-        requireValid(elements.isArray && elements.size() in 1..MAX_ELEMENTS)
+        requireValid(elements.isArray && elements.size() in 1..MAX_OPERATION_ELEMENTS)
         requireValid(mapper.writeValueAsBytes(elements).size <= MAX_ELEMENT_OPERATION_BYTES)
         val changes = elements.toList()
         requireValid(changes.map { it.path("id").asText() }.distinct().size == changes.size)
         changes.forEach(::validateElement)
-        requireValid(pointCount(changes) <= MAX_TOTAL_POINTS)
+        requireValid(pointCount(changes) <= MAX_OPERATION_POINTS)
         val files = body.get("files")?.let { node ->
             requireValid(node.isObject && node.size() <= MAX_FILES)
             node.fields().asSequence().associate { (key, file) ->
@@ -43,27 +43,26 @@ class RoomWhiteboardValidator(private val mapper: ObjectMapper) {
         return ids.toSet()
     }
 
-    fun validateScene(elements: List<JsonNode>, files: Map<String, JsonNode> = emptyMap()) {
-        requireValid(elements.size <= MAX_ELEMENTS && pointCount(elements) <= MAX_TOTAL_POINTS)
-        requireValid(mapper.writeValueAsBytes(elements).size <= MAX_SCENE_BYTES)
-        requireValid(files.size <= MAX_FILES && files.values.sumOf(::decodedFileSize) <= MAX_BOARD_FILE_BYTES)
-        elements.filter { it.path("type").asText() == "image" }.forEach { requireValid(files.containsKey(it.path("fileId").asText())) }
+    internal fun validateUsage(usage: WhiteboardUsage) {
+        requireSceneCapacity(usage.elements <= MAX_STORED_ELEMENTS && usage.points <= MAX_STORED_POINTS)
+        requireSceneCapacity(usage.visibleElements <= MAX_SCENE_ELEMENTS && usage.visiblePoints <= MAX_SCENE_POINTS)
+        requireSceneCapacity(usage.sceneBytes <= MAX_STORED_BYTES && usage.visibleSceneBytes <= MAX_SCENE_BYTES)
+        requireSceneCapacity(usage.files <= MAX_FILES && usage.fileBytes <= MAX_BOARD_FILE_BYTES)
     }
 
+    internal fun imageReferences(elements: Collection<JsonNode>): Set<String> =
+        elements.filter { it.path("type").asText() == "image" }.mapTo(mutableSetOf()) { it.path("fileId").asText() }
+
+    internal fun requireAssets(referenced: Set<String>, available: Set<String>) = requireValid(available.containsAll(referenced))
+
     /** IDs are immutable content identities; SDK retrieval metadata may differ. */
-    fun mergeFiles(current: Map<String, JsonNode>, incoming: Map<String, JsonNode>, elements: List<JsonNode>): Map<String, JsonNode> {
-        val merged = current.toMutableMap()
-        val referenced = elements.filter { it.path("type").asText() == "image" }.map { it.path("fileId").asText() }.toSet()
-        incoming.forEach { (key, file) ->
+    internal fun newFiles(current: Map<String, JsonNode>, incoming: Map<String, JsonNode>, referenced: Set<String>): Map<String, JsonNode> =
+        incoming.filter { (key, file) ->
             val previous = current[key]
-            if (previous != null) requireValid(previous.path("dataURL") == file.path("dataURL") && previous.path("mimeType") == file.path("mimeType"))
-            else {
-                requireValid(key in referenced)
-                merged[key] = file
-            }
+            if (previous == null) requireValid(key in referenced)
+            else requireValid(previous.path("dataURL") == file.path("dataURL") && previous.path("mimeType") == file.path("mimeType"))
+            previous == null
         }
-        return merged
-    }
 
     /** Object key order is not part of a retry's identity; array order is. */
     fun canonical(node: JsonNode): JsonNode = when {
@@ -111,7 +110,7 @@ class RoomWhiteboardValidator(private val mapper: ObjectMapper) {
             groups.forEach(::id)
         }
         element.get("boundElements")?.takeUnless { it.isNull }?.let { bound ->
-            requireValid(bound.isArray && bound.size() <= MAX_ELEMENTS)
+            requireValid(bound.isArray && bound.size() <= MAX_OPERATION_ELEMENTS)
             bound.forEach { reference ->
                 objectFields(reference, setOf("id", "type")); id(reference.path("id"))
                 requireValid(reference.path("type").asText() in setOf("arrow", "text"))
@@ -202,7 +201,7 @@ class RoomWhiteboardValidator(private val mapper: ObjectMapper) {
         requireValid(width in 1..MAX_IMAGE_DIMENSION && height in 1..MAX_IMAGE_DIMENSION && width.toLong() * height <= MAX_IMAGE_PIXELS)
     }
 
-    private fun decodedFileSize(file: JsonNode): Long {
+    internal fun decodedFileSize(file: JsonNode): Long {
         val data = file.path("dataURL").asText()
         val padding = when { data.endsWith("==") -> 2; data.endsWith("=") -> 1; else -> 0 }
         return (data.length - data.indexOf(',') - 1).toLong() / 4 * 3 - padding
@@ -289,18 +288,27 @@ class RoomWhiteboardValidator(private val mapper: ObjectMapper) {
         if (!value) throw ApiException(HttpStatus.BAD_REQUEST, "Некорректное содержимое доски или превышен её размер", code = "WHITEBOARD_INVALID_DOCUMENT")
     }
 
+    private fun requireSceneCapacity(value: Boolean) {
+        if (!value) throw ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "Достигнут лимит размера общей доски", code = "WHITEBOARD_SCENE_LIMIT")
+    }
+
     private companion object {
         const val MAX_OPERATION_BYTES = 8 * 1024 * 1024
-        const val MAX_ELEMENT_OPERATION_BYTES = 512_000
+        const val MAX_ELEMENT_OPERATION_BYTES = 2_000_000
         const val MAX_FILE_BYTES = 5 * 1024 * 1024
         const val MAX_BOARD_FILE_BYTES = 20L * 1024 * 1024
         const val MAX_FILES = 100
         const val MAX_IMAGE_DIMENSION = 16_384
         const val MAX_IMAGE_PIXELS = 40_000_000L
-        const val MAX_SCENE_BYTES = 2_000_000
-        const val MAX_ELEMENTS = 5_000
+        const val MAX_OPERATION_ELEMENTS = 5_000
+        const val MAX_OPERATION_POINTS = 100_000L
+        const val MAX_SCENE_BYTES = 12_000_000
+        const val MAX_SCENE_ELEMENTS = 20_000
+        const val MAX_SCENE_POINTS = 500_000L
+        const val MAX_STORED_BYTES = 16_000_000
+        const val MAX_STORED_ELEMENTS = 25_000
+        const val MAX_STORED_POINTS = 650_000L
         const val MAX_STROKE_POINTS = 20_000
-        const val MAX_TOTAL_POINTS = 100_000L
         const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
         const val MAX_COORDINATE = 10_000_000.0
         val TYPES = setOf("freedraw", "text", "line", "arrow", "rectangle", "diamond", "ellipse", "frame", "image")

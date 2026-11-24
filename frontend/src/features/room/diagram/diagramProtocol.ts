@@ -1,7 +1,8 @@
 export type DiagramPatch = { readonly [key: string]: unknown };
 export type PendingDiagramChange = { readonly operationId: string; readonly patch: DiagramPatch };
+export type DiagramSaveBatch = { readonly operationId: string; readonly changes: ReadonlyArray<PendingDiagramChange> };
 export type DiagramOperation = { readonly sequence: number; readonly operationId: string; readonly sessionId: string; readonly xml: string | null; readonly patch?: DiagramPatch; readonly checksum?: string };
-export type DiagramDocument = { readonly diagramId: string; readonly sequence: number; readonly xml: string; readonly canEdit: boolean; readonly editor: "drawio"; readonly schemaVersion: 1; readonly operations: ReadonlyArray<DiagramOperation>; readonly requiresSnapshot: boolean };
+export type DiagramDocument = { readonly diagramId: string; readonly sequence: number; readonly xml: string | null; readonly canEdit: boolean; readonly editor: "drawio"; readonly schemaVersion: 1; readonly operations: ReadonlyArray<DiagramOperation>; readonly requiresSnapshot: boolean };
 export type DiagramOrderPage = { readonly id: string; readonly cells: ReadonlyArray<{ readonly id: string; readonly parent: string | null }> };
 export function readDrawioChecksum(input: unknown): string {
   if (typeof input === "number" && Number.isSafeInteger(input)) return String(input);
@@ -36,9 +37,14 @@ export function parseDiagramDocument(input: unknown): DiagramDocument {
   if (!isDiagramRecord(input) || input.editor !== "drawio" || input.schemaVersion !== 1 || typeof input.canEdit !== "boolean" || typeof input.requiresSnapshot !== "boolean" || !Array.isArray(input.operations)) return invalid();
   const acceptedSequence = sequence(input.sequence);
   const diagramId = text(input.diagramId);
+  const xml = input.xml == null ? null : text(input.xml);
+  if (xml === null && input.requiresSnapshot) return invalid();
   const operations = input.operations.map(operation => parseDiagramOperation(operation, diagramId));
-  if (operations.some((operation, index) => operation.xml === null || operation.sequence > acceptedSequence || (index > 0 && operation.sequence <= operations[index - 1]!.sequence))) return invalid();
-  return { diagramId, sequence: acceptedSequence, xml: text(input.xml), canEdit: input.canEdit, editor: "drawio", schemaVersion: 1, operations, requiresSnapshot: input.requiresSnapshot };
+  if (operations.some((operation, index) =>
+    (operation.xml === null && !operation.patch) || (xml === null && !operation.patch)
+    || operation.sequence > acceptedSequence || (index > 0 && operation.sequence <= operations[index - 1]!.sequence)
+  )) return invalid();
+  return { diagramId, sequence: acceptedSequence, xml, canEdit: input.canEdit, editor: "drawio", schemaVersion: 1, operations, requiresSnapshot: input.requiresSnapshot };
 }
 
 export function buildDiagramOrderPatch(pages: ReadonlyArray<DiagramOrderPage>): DiagramPatch {
@@ -54,6 +60,22 @@ export function buildDiagramOrderPatch(pages: ReadonlyArray<DiagramOrderPage>): 
     updates.set(page.id, { cells: { u: Object.fromEntries(cells) } });
   }
   return { u: Object.fromEntries(updates) };
+}
+
+/** Native replay ignores an insert when its ID already exists locally. */
+export function diagramInsertOrderPatch(patch: DiagramPatch): DiagramPatch | undefined {
+  if (!isDiagramRecord(patch.u)) return;
+  const pages: Array<[string, unknown]> = [];
+  for (const [pageId, page] of Object.entries(patch.u)) {
+    if (!isDiagramRecord(page) || !isDiagramRecord(page.cells) || !Array.isArray(page.cells.i)) continue;
+    const moves: Array<[string, { parent: string; previous: string }]> = [];
+    for (const cell of page.cells.i) {
+      if (!isDiagramRecord(cell) || typeof cell.id !== "string" || typeof cell.parent !== "string") continue;
+      moves.push([cell.id, { parent: cell.parent, previous: typeof cell.previous === "string" ? cell.previous : "" }]);
+    }
+    if (moves.length) pages.push([pageId, { cells: { u: Object.fromEntries(moves) } }]);
+  }
+  if (pages.length) return { u: Object.fromEntries(pages) };
 }
 
 export function diagramOrderPatchFromXml(xml: string): DiagramPatch {
@@ -76,6 +98,9 @@ export function diagramOrderPatchFromXml(xml: string): DiagramPatch {
 export function createDiagramQueue() {
   let changes: ReadonlyArray<PendingDiagramChange> = [];
   let revoked = false;
+  let batch: DiagramSaveBatch | undefined;
+  let refusedCount: number | undefined;
+  let retryRequested = false;
   return {
     get size() { return changes.length; },
     get changes() { return changes; },
@@ -83,11 +108,37 @@ export function createDiagramQueue() {
       if (revoked || changes.some((queued) => queued.operationId === change.operationId)) return false;
       changes = [...changes, change]; return true;
     },
-    peek(): PendingDiagramChange | undefined { return changes[0]; },
-    acknowledge(operationId: string): boolean {
-      if (revoked || changes[0]?.operationId !== operationId) return false;
-      changes = changes.slice(1); return true;
+    nextBatch(createOperationId: () => string): DiagramSaveBatch | undefined {
+      if (batch) return batch;
+      const head = changes[0];
+      if (!head || (refusedCount === changes.length && !retryRequested)) return undefined;
+      batch = refusedCount === undefined
+        ? { operationId: head.operationId, changes: [head] }
+        : { operationId: createOperationId(), changes };
+      return batch;
     },
-    revoke(): void { revoked = true; changes = []; },
+    reject(operationId: string): boolean {
+      if (!batch || batch.operationId !== operationId) return false;
+      refusedCount = batch.changes.length;
+      batch = undefined;
+      retryRequested = false;
+      return true;
+    },
+    retry(): void { retryRequested = refusedCount !== undefined; },
+    acknowledge(operationId: string): boolean {
+      if (!batch || batch.operationId !== operationId) return false;
+      changes = changes.slice(batch.changes.length);
+      batch = undefined;
+      refusedCount = undefined;
+      retryRequested = false;
+      return true;
+    },
+    revoke(): void {
+      revoked = true;
+      changes = [];
+      batch = undefined;
+      refusedCount = undefined;
+      retryRequested = false;
+    },
   };
 }

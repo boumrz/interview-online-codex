@@ -1,5 +1,6 @@
 package com.interviewonline.dto
 
+import com.fasterxml.jackson.annotation.JsonProperty
 import com.fasterxml.jackson.databind.JsonNode
 
 data class RoomWhiteboardChangeRequest(
@@ -17,6 +18,7 @@ data class RoomWhiteboardDto(
     val canEdit: Boolean,
     val taskId: String? = null,
     val files: Map<String, JsonNode> = emptyMap(),
+    @get:JsonProperty("isDelta") val isDelta: Boolean = false,
 )
 
 data class RoomWhiteboardOperationDto(

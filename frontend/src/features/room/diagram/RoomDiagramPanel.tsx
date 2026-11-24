@@ -5,10 +5,10 @@ import type { CanvasPoint } from "../canvasCursorGeometry";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button, Modal } from "antd";
 import { API_BASE_URL } from "../../../config/runtime";
-import { roomRealtimeFetch } from "../roomRealtimeTransport";
+import { roomRealtimeFetch, withRoomRequestDeadline } from "../roomRealtimeTransport";
 import { useThemeMode } from "../../theme/ThemeProvider";
 import { createDrawioBridge, type DrawioEvent } from "./drawioBridge";
-import { createDiagramQueue, diagramOrderPatchFromXml, isDiagramRecord, parseDiagramDocument, parseDiagramOperation, readDrawioChecksum, type DiagramDocument, type PendingDiagramChange } from "./diagramProtocol";
+import { createDiagramQueue, diagramInsertOrderPatch, diagramOrderPatchFromXml, isDiagramRecord, parseDiagramDocument, parseDiagramOperation, type DiagramDocument, type DiagramOperation, type DiagramPatch } from "./diagramProtocol";
 import { classifyDiagramResponse } from "./diagramRequestPolicy";
 import { useDiagramExpansion } from "./useDiagramExpansion";
 import { normalizeDrawingColor } from "../drawingColor";
@@ -16,6 +16,7 @@ import { RoomCanvasToolbar } from "../RoomCanvasToolbar";
 import { TaskCanvasSessions, type TaskCanvasLifecycle } from "../TaskCanvasSessions";
 import { matchesCanvasTask, canvasTaskMismatch } from "../canvasTaskScope";
 import { installDrawioDrawingDefaults } from "./drawioDrawingDefaults";
+import { installDrawioDocumentDiff } from "./drawioDocumentDiff";
 import { installDrawioToolbarMenus } from "./drawioToolbarMenus";
 import styles from "./RoomDiagramPanel.module.css";
 
@@ -38,7 +39,9 @@ export type RoomDiagramPanelProps = {
 type PanelState = { loaded: boolean; editable: boolean; message: string; error: boolean; busy: boolean; preview?: string; previewOrigin?: CanvasPoint; presentationOnly: boolean; accessDenied: boolean; canDiscard: boolean };
 type Bridge = ReturnType<typeof createDrawioBridge>;
 type ExportFormat = "drawio" | "png" | "svg";
-type Controller = { refresh(): void; permissionsChanged(): void; editorEvent(event: DrawioEvent, canonical: boolean): void; export(format: ExportFormat): void; retire(onSettled: () => void): () => void; destroy(): void };
+type Controller = { refresh(): void; retry(): void; permissionsChanged(): void; editorEvent(event: DrawioEvent, canonical: boolean): void; export(format: ExportFormat): void; exportDraft(): void; retire(onSettled: () => void): () => void; destroy(): void };
+type SaveAttempt = { operationId: string; diagramId: string; baseSequence: number; body: string };
+type DiagramSnapshot = DiagramDocument & { xml: string };
 const initialState: PanelState = { loaded: false, editable: false, message: "Подготавливаем схему…", error: false, busy: false, presentationOnly: false, accessDenied: false, canDiscard: false };
 
 const editorUrl = "/drawio/?embed=1&proto=json&spin=1&configure=1&pages=0&offline=1&local=1&stealth=1&gapi=0&od=0&gh=0&gl=0&saveAndExit=0&noSaveBtn=1&noExitBtn=1&ui=kennedy&lang=ru";
@@ -76,6 +79,7 @@ function createController(options: {
   notify: (state: PanelState) => void;
   drawingColor: string;
   configureNativeEditor(canonical: boolean): void;
+  diffDocuments(before: string, after: string): DiagramPatch;
   getPreviewOrigin(): CanvasPoint | undefined;
 }): Controller {
   const { visible, canonical } = options;
@@ -92,20 +96,45 @@ function createController(options: {
   let refreshQueued = false;
   let drainQueued = false;
   let permissionEpoch = 0;
-  let verifiedSequence = -1;
-  let validationBlocked = false;
+  let previewSequence: number | undefined;
+  let refusalMessage: string | undefined;
+  let rejectedProof: string | null = null;
   let scopeMismatch = false;
   let onRetired: (() => void) | undefined;
   const configuredFrames = new Set<boolean>();
-  const attempts = new Map<string, { diagramId: string; operationId: string; baseSequence: number; xml: string; patch: PendingDiagramChange["patch"]; checksum?: string }>();
+  let attempt: SaveAttempt | undefined;
   const update = (next: Partial<PanelState>) => {
     if (!closed) { state = { ...state, ...next }; options.notify(state); }
   };
   const editable = () => !scopeMismatch && accepted?.canEdit === true && !options.current().readOnly;
+  const ready = () => {
+    const current = options.current();
+    return current.connected && Boolean(current.eventToken) && current.eventToken !== rejectedProof;
+  };
+  const canExport = (proof: RoomDiagramPanelProps["eventToken"]) => {
+    const current = options.current();
+    return !closed && !scopeMismatch && ready() && current.active && current.eventToken === proof;
+  };
   const releaseIfSaved = () => { if (!closed && queue.size === 0) onRetired?.(); };
   const savedStatus = () => {
-    if (!validationBlocked && !scopeMismatch) update({ message: !accepted ? options.current().connected ? "Подготавливаем схему…" : "Ожидаем подключение к комнате…" : !options.current().connected ? "Восстанавливаем связь · Новые изменения ещё не сохранены" : queue.size ? "Сохранение…" : editable() ? "Сохранено" : "Только просмотр · Сохранённая схема", error: false, editable: editable() });
+    if (!scopeMismatch) {
+      if (refusalMessage) update({ message: refusalMessage, error: true, editable: editable(), canDiscard: true });
+      else update({ message: !accepted ? ready() ? "Подготавливаем схему…" : "Ожидаем подключение к комнате…" : !ready() ? "Восстанавливаем связь · Новые изменения ещё не сохранены" : queue.size ? "Сохранение…" : editable() ? "Сохранено" : "Только просмотр · Сохранённая схема", error: false, editable: editable(), canDiscard: false });
+    }
     releaseIfSaved();
+  };
+  const clearPending = () => {
+    queue.revoke();
+    queue = createDiagramQueue();
+    attempt = undefined;
+    refusalMessage = undefined;
+    rejectedProof = null;
+  };
+  const confirm = (operationId: string) => {
+    if (!queue.acknowledge(operationId)) return false;
+    attempt = undefined;
+    refusalMessage = undefined;
+    return true;
   };
 
   function fail(error: unknown): void {
@@ -119,7 +148,8 @@ function createController(options: {
     serial = serial.then(async () => { if (!closed) await job(); }).catch(fail);
   }
 
-  async function request(method: "GET" | "POST", afterSequence?: number, body?: unknown): Promise<Response> {
+  async function request(method: "GET" | "POST", afterSequence?: number, body?: string) {
+    const epoch = permissionEpoch;
     const props = options.current();
     const headers: Record<string, string> = { Accept: "application/json" };
     if (props.authToken) headers.Authorization = `Bearer ${props.authToken}`;
@@ -128,162 +158,251 @@ function createController(options: {
     if (props.eventToken) headers["X-Room-Event-Token"] = props.eventToken;
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const query = new URLSearchParams({ sessionId: props.sessionId, taskId: taskId ?? "" });
-    if (afterSequence !== undefined) query.set("afterSequence", String(afterSequence));
-    const response = await roomRealtimeFetch(`${API_BASE_URL}/rooms/${encodeURIComponent(props.inviteCode)}/diagram${method === "POST" ? "/changes" : ""}?${query}`, {
-      method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(12_000)]),
-    });
-    const action = classifyDiagramResponse(response.status, method, props.eventToken ?? null, options.current().eventToken ?? null, options.current().connected);
-    if (action === "recover-proof") {
-      const error = new Error("Ожидаем подтверждение нового подключения"); error.name = "DiagramAuthorityPending";
-      controller.refresh(); throw error;
-    }
-    if (action === "reset-document") {
-      validationBlocked = true;
-      update({ canDiscard: true, error: true, message: "Изменение схемы отклонено. Несохранённые изменения остаются в этой вкладке." });
-      throw new Error("Изменение схемы отклонено. Вернитесь к сохранённой схеме, чтобы продолжить.");
-    }
-    if (action === "deny-write") {
-      queue.revoke(); attempts.clear(); permissionEpoch++;
-      validationBlocked = false;
-      if (accepted) accepted = { ...accepted, canEdit: false };
-      update({ editable: false, preview: undefined, canDiscard: false, error: true, message: "Редактирование схемы больше недоступно" });
-      controller.refresh();
-      throw new Error("Редактирование схемы больше недоступно");
-    }
-    if (action === "deny-read") {
-      queue.revoke(); attempts.clear(); permissionEpoch++;
-      accepted = undefined; visibleLoaded = false;
-      update({ loaded: false, editable: false, preview: undefined, error: true, accessDenied: true, message: "Схема недоступна. Доступ к комнате изменился." });
-      throw new Error("Схема недоступна. Доступ к комнате изменился.");
-    }
-    return response;
+    if (afterSequence !== undefined) { query.set("afterSequence", String(afterSequence)); query.set("delta", "true"); }
+    const url = `${API_BASE_URL}/rooms/${encodeURIComponent(props.inviteCode)}/diagram${method === "POST" ? "/changes" : ""}?${query}`;
+    const obsolete = () => closed || epoch !== permissionEpoch;
+    const isCurrentProof = () => {
+      const current = options.current();
+      return current.connected && props.eventToken === current.eventToken;
+    };
+    const authorityPending = () => {
+      const error = new Error("Ожидаем подтверждение нового подключения");
+      error.name = "DiagramAuthorityPending";
+      if (ready()) controller.refresh();
+      return error;
+    };
+    return withRoomRequestDeadline(120_000, async (signal, timedOut) => {
+      let response: Response;
+      let data: unknown;
+      for (let retry = 0; ; retry++) {
+        if (obsolete()) return;
+        if (!isCurrentProof()) throw authorityPending();
+        try {
+          response = await roomRealtimeFetch(url, { method, headers, body, signal });
+          if (response.ok) data = await response.json();
+          else if ([400, 403, 409, 413, 422].includes(response.status)) data = await response.json().catch(() => undefined);
+          break;
+        } catch {
+          if (obsolete()) return;
+          if (!isCurrentProof()) throw authorityPending();
+          if (timedOut()) throw new Error("Сервер не успел ответить. Повторите действие.");
+          if (retry > 0) throw new Error("Не удалось получить ответ сервера. Повторите действие.");
+          // A transport error can follow a commit. Repeat the same body and
+          // operation ID only, giving a brief network interruption time to clear.
+          await new Promise<void>(resolve => setTimeout(resolve, 250));
+        }
+      }
+      if (obsolete()) return;
+      // A previous connection's response must not reject or revoke a live draft.
+      if (!isCurrentProof()) throw authorityPending();
+      const current = options.current();
+      const code = isDiagramRecord(data) ? data.code : undefined;
+      const action = classifyDiagramResponse(response.status, method, props.eventToken ?? null, current.eventToken ?? null, current.connected, code);
+      if (action === "recover-proof") {
+        rejectedProof = props.eventToken ?? null;
+        throw authorityPending();
+      }
+      if (action === "deny-write") {
+        clearPending(); permissionEpoch++;
+        if (accepted) accepted = { ...accepted, canEdit: false };
+        update({ editable: false, preview: undefined, canDiscard: false, error: true, message: "Редактирование схемы больше недоступно" });
+        controller.refresh();
+        return;
+      }
+      if (action === "deny-read") {
+        clearPending(); permissionEpoch++;
+        accepted = undefined; visibleLoaded = false; previewSequence = undefined;
+        update({ loaded: false, editable: false, preview: undefined, canDiscard: false, error: true, accessDenied: true, message: "Схема недоступна. Доступ к комнате изменился." });
+        return;
+      }
+      return { action, data, status: response.status };
+    }, lifetime.signal);
   }
 
   async function canonicalLoad(xml: string): Promise<void> {
     await canonical.request("load", { xml, autosave: 0, diffSync: true });
   }
 
-  async function preview(): Promise<void> {
-    if (!accepted) return;
-    await canonicalLoad(accepted.xml);
-    const result = await canonical.request("export", { format: "svg", background: "#ffffff" });
-    if (typeof result.data !== "string" || !result.data.startsWith("data:image/svg+xml")) throw new Error("Не удалось подготовить просмотр схемы");
-    update({ preview: result.data, previewOrigin: options.getPreviewOrigin() });
-  }
-
-  async function restoreVisible(document: DiagramDocument): Promise<void> {
-    update({ busy: visibleLoaded });
-    await visible.request("load", { xml: document.xml, autosave: 1, diffSync: true });
-    visibleLoaded = true;
-    for (const pending of queue.changes) await visible.request("patch", { patch: pending.patch });
-    await visible.request("patch", { patch: diagramOrderPatchFromXml(document.xml) });
-    update({ busy: false, loaded: true });
-  }
-
-  async function verifyVisible(): Promise<void> {
-    if (!accepted || queue.size || verifiedSequence === accepted.sequence) return;
-    const document = accepted;
-    await canonicalLoad(document.xml);
-    const expected = await canonical.request("getDiff");
-    const actual = await visible.request("getDiff");
-    if (queue.size || accepted.sequence !== document.sequence) return;
-    const expectedChecksum = readDrawioChecksum(expected.checksum);
-    if (expectedChecksum !== readDrawioChecksum(actual.checksum)) {
-      update({ busy: true, message: "Восстанавливаем сохранённую схему…" });
-      await restoreVisible(document);
-      const restored = await visible.request("getDiff");
-      if (queue.size) return;
-      if (readDrawioChecksum(restored.checksum) !== expectedChecksum) throw new Error("Не удалось согласовать схему. Повторите восстановление.");
-    }
-    verifiedSequence = document.sequence;
-  }
-
-  async function pull(): Promise<void> {
-    if (!readyCanonical || !readyVisible || !options.current().connected) { savedStatus(); return; }
-    const epoch = permissionEpoch;
-    const previous = accepted;
-    const response = await request("GET", previous?.sequence);
-    if (!response.ok) throw new Error("Не удалось загрузить схему. Повторите действие.");
-    const body: unknown = await response.json();
-    if (closed || epoch !== permissionEpoch) return;
-    scopeMismatch = !matchesCanvasTask(body, taskId);
+  async function readDocument(afterSequence?: number): Promise<DiagramDocument | undefined> {
+    const response = await request("GET", afterSequence);
+    if (!response) return;
+    if (response.action !== "accepted") throw new Error("Не удалось загрузить схему. Повторите действие.");
+    scopeMismatch = !matchesCanvasTask(response.data, taskId);
     if (scopeMismatch) {
       update({ editable: false, error: true, message: canvasTaskMismatch });
       return;
     }
-    const document = parseDiagramDocument(body);
-    if (previous && document.diagramId === previous.diagramId && document.sequence < previous.sequence) return;
-    if (previous && document.diagramId !== previous.diagramId) { queue.revoke(); queue = createDiagramQueue(); attempts.clear(); visibleLoaded = false; }
-    if (!document.canEdit || options.current().readOnly) { queue.revoke(); attempts.clear(); validationBlocked = false; update({ canDiscard: false }); }
-    accepted = document;
-    if (!visibleLoaded) await restoreVisible(document);
-    else if (previous && document.sequence > previous.sequence) {
-      const operations = document.operations.filter((operation) => operation.sequence > previous.sequence);
-      const contiguous = !document.requiresSnapshot && operations.length === document.sequence - previous.sequence && operations.every((operation, index) => operation.sequence === previous.sequence + index + 1);
-      if (!contiguous || operations.some((operation) => !operation.patch)) {
-        for (const operation of operations) if (queue.acknowledge(operation.operationId)) attempts.delete(operation.operationId);
-        await restoreVisible(document);
-      } else {
-        for (const operation of operations) {
-          if (queue.acknowledge(operation.operationId)) attempts.delete(operation.operationId);
-          else await visible.request("patch", { patch: operation.patch });
+    return parseDiagramDocument(response.data);
+  }
+
+  async function readSnapshot(): Promise<DiagramSnapshot | undefined> {
+    const document = await readDocument();
+    if (!document) return;
+    if (document.xml === null) throw new Error("Сервер не вернул снимок схемы.");
+    return { ...document, xml: document.xml };
+  }
+
+  async function restoreVisible(document: DiagramSnapshot): Promise<void> {
+    update({ busy: visibleLoaded });
+    await visible.request("load", { xml: document.xml, autosave: 1, diffSync: true });
+    for (const pending of queue.changes) await visible.request("patch", { patch: pending.patch });
+    if (queue.size) await visible.request("patch", { patch: diagramOrderPatchFromXml(document.xml) });
+    visibleLoaded = true;
+    update({ busy: false, loaded: true });
+  }
+
+  function contiguousOperations(previous: DiagramDocument | undefined, document: DiagramDocument): readonly DiagramOperation[] | undefined {
+    if (!previous || previous.diagramId !== document.diagramId || document.requiresSnapshot) return;
+    const operations = document.operations.filter(operation => operation.sequence > previous.sequence);
+    if (operations.length === document.sequence - previous.sequence &&
+      operations.every((operation, index) => operation.patch && operation.sequence === previous.sequence + index + 1)) return operations;
+  }
+
+  async function pull(resumeWrites = true, forceSnapshot = false): Promise<void> {
+    if (!readyCanonical || !readyVisible || !ready()) { savedStatus(); return; }
+    const epoch = permissionEpoch;
+    const previous = accepted;
+    const canUseBaseline = !forceSnapshot && (visibleLoaded || (previous !== undefined && previewSequence === previous.sequence));
+    let document = await readDocument(canUseBaseline ? previous?.sequence : undefined);
+    if (!document || epoch !== permissionEpoch) return;
+    const changedDocument = previous && document.diagramId !== previous.diagramId;
+    if (previous && !changedDocument && document.sequence < previous.sequence) return;
+    if (changedDocument) { clearPending(); visibleLoaded = false; previewSequence = undefined; }
+    const canEdit = document.canEdit && !options.current().readOnly;
+    if (!canEdit) clearPending();
+    try {
+      const operations = forceSnapshot ? undefined : contiguousOperations(previous, document);
+      if (canEdit) {
+        if (visibleLoaded && operations) {
+          let appliedPeer = false;
+          for (const operation of operations) {
+            if (confirm(operation.operationId)) continue;
+            await visible.request("patch", { patch: operation.patch });
+            appliedPeer = true;
+          }
+          if (appliedPeer) {
+            for (const pending of queue.changes) {
+              await visible.request("patch", { patch: pending.patch });
+              const placement = diagramInsertOrderPatch(pending.patch);
+              if (placement) await visible.request("patch", { patch: placement });
+            }
+          }
+        } else {
+          const snapshot = document.xml !== null ? { ...document, xml: document.xml } : await readSnapshot();
+          if (!snapshot || epoch !== permissionEpoch) return;
+          document = snapshot;
+          if (snapshot.canEdit && !options.current().readOnly) await restoreVisible(snapshot);
+          else { visibleLoaded = false; clearPending(); }
         }
-        for (const pending of queue.changes) await visible.request("patch", { patch: pending.patch });
-        await visible.request("patch", { patch: diagramOrderPatchFromXml(document.xml) });
       }
+      if (!document.canEdit || options.current().readOnly) {
+        visibleLoaded = false;
+        if (previewSequence !== document.sequence) {
+          if (previous && previewSequence === previous.sequence && operations) {
+            for (const operation of operations) await canonical.request("patch", { patch: operation.patch });
+          } else {
+            const snapshot = document.xml !== null ? { ...document, xml: document.xml } : await readSnapshot();
+            if (!snapshot || epoch !== permissionEpoch) return;
+            document = snapshot;
+            await canonicalLoad(snapshot.xml);
+          }
+          const result = await canonical.request("export", { format: "svg", background: "#ffffff" });
+          if (typeof result.data !== "string" || !result.data.startsWith("data:image/svg+xml")) throw new Error("Не удалось подготовить просмотр схемы");
+          if (epoch !== permissionEpoch || !ready()) return;
+          previewSequence = document.sequence;
+          update({ loaded: true, preview: result.data, previewOrigin: options.getPreviewOrigin() });
+        }
+      } else {
+        previewSequence = undefined;
+      }
+    } catch (error) {
+      // Retry from a complete snapshot if a native patch only partly applied.
+      visibleLoaded = false;
+      previewSequence = undefined;
+      throw error;
     }
-    await verifyVisible();
-    if (!editable()) await preview();
+    if (closed || epoch !== permissionEpoch || !ready()) return;
+    accepted = { ...document, operations: [] };
     savedStatus();
-    drain();
+    if (resumeWrites) drain();
   }
 
   async function sendHead(): Promise<void> {
-    const head = queue.peek();
-    if (!head || !accepted || !editable() || !options.current().connected || validationBlocked) return;
+    if (!accepted || !editable() || !ready()) return;
+    const batch = queue.nextBatch(() => crypto.randomUUID());
+    if (!batch) return;
     const epoch = permissionEpoch;
-    let attempt = attempts.get(head.operationId);
     if (!attempt) {
-      await canonicalLoad(accepted.xml);
-      await canonical.request("patch", { patch: head.patch });
-      const result = await canonical.request("export", { format: "xml" });
-      const check = await canonical.request("getDiff");
-      attempt = { diagramId: accepted.diagramId, operationId: head.operationId, baseSequence: accepted.sequence, xml: editorXml(result), patch: head.patch };
-      attempt.checksum = readDrawioChecksum(check.checksum);
-      attempts.set(head.operationId, attempt);
+      let base = accepted;
+      let patch = batch.changes[0]!.patch;
+      if (batch.changes.length > 1) {
+        const snapshot = await readSnapshot();
+        if (!snapshot || epoch !== permissionEpoch || !snapshot.canEdit || snapshot.diagramId !== base.diagramId) return;
+        base = snapshot;
+        await canonicalLoad(snapshot.xml);
+        for (const change of batch.changes) await canonical.request("patch", { patch: change.patch });
+        const result = await canonical.request("export", { format: "xml" });
+        patch = options.diffDocuments(snapshot.xml, editorXml(result));
+        previewSequence = undefined;
+      }
+      if (closed || epoch !== permissionEpoch || !editable() || !ready()) return;
+      const { operationId } = batch;
+      const { diagramId, sequence: baseSequence } = base;
+      const body = JSON.stringify({ diagramId, operationId, baseSequence, patch });
+      attempt = { diagramId, operationId, baseSequence, body };
     }
-    if (closed || epoch !== permissionEpoch || !editable()) return;
+    const sent = attempt;
     update({ message: "Сохранение…", error: false });
-    const response = await request("POST", undefined, attempt);
-    if (closed || epoch !== permissionEpoch || !editable()) return;
-    if (response.status === 409) {
-      attempts.delete(head.operationId);
-      await pull();
+    const response = await request("POST", undefined, sent.body);
+    if (!response || closed || epoch !== permissionEpoch || !editable()) return;
+    const code = isDiagramRecord(response.data) ? response.data.code : undefined;
+    if (response.action === "reset-document") {
+      if (!queue.reject(sent.operationId)) return;
+      attempt = undefined;
+      refusalMessage = code === "DIAGRAM_SCENE_LIMIT"
+        ? "Сохранение отклонено. Достигнут лимит схемы. Уменьшите схему и повторите сохранение."
+        : code === "DIAGRAM_CHANGE_LIMIT" || response.status === 413
+          ? "Сохранение отклонено. Слишком большой объём изменений. Черновик остаётся в этой вкладке."
+          : "Изменение схемы отклонено. Черновик остаётся в этой вкладке.";
+      savedStatus();
+      // Edits queued during the rejected POST can already contain a correction.
+      drain();
       return;
     }
-    if (!response.ok) throw new Error("Не удалось сохранить схему. Изменения остаются в открытой комнате.");
-    const body: unknown = await response.json();
-    if (closed || epoch !== permissionEpoch || !editable()) return;
-    const operation = parseDiagramOperation(body, attempt.diagramId);
-    if (operation.operationId !== head.operationId) throw new Error("Не удалось подтвердить сохранение схемы");
-    queue.acknowledge(head.operationId); attempts.delete(head.operationId);
-    if (operation.xml === null) {
-      await pull();
-    } else if (operation.sequence > accepted.sequence) {
-      accepted = { ...accepted, sequence: operation.sequence, xml: operation.xml, operations: [], requiresSnapshot: false };
-      await visible.request("patch", { patch: head.patch });
-      for (const pending of queue.changes) await visible.request("patch", { patch: pending.patch });
-      await visible.request("patch", { patch: diagramOrderPatchFromXml(operation.xml) });
+    if (response.action === "conflict" && code === "DIAGRAM_VERSION_CONFLICT") {
+      attempt = undefined;
+      const currentRevision = isDiagramRecord(response.data) ? response.data.currentRevision : undefined;
+      const conflict = new Error("Версия схемы изменилась. Повторите сохранение черновика.");
+      if (typeof currentRevision !== "number" || !Number.isSafeInteger(currentRevision) || currentRevision <= sent.baseSequence) throw conflict;
+      await pull(false);
+      if (!ready() || !editable()) return;
+      if (!accepted || accepted.sequence <= sent.baseSequence) throw conflict;
+      drain();
+      return;
     }
-    await verifyVisible();
+    if (response.action !== "accepted") throw new Error("Не удалось сохранить схему. Изменения остаются в открытой комнате.");
+    const operation = parseDiagramOperation(response.data, sent.diagramId);
+    if (operation.operationId !== sent.operationId || operation.sequence < sent.baseSequence) throw new Error("Не удалось подтвердить сохранение схемы");
+    if (operation.sequence > accepted.sequence + 1 || !visibleLoaded) await pull(false);
+    const alreadyInSnapshot = attempt === sent && accepted !== undefined && operation.sequence <= accepted.sequence;
+    if (attempt === sent && !confirm(operation.operationId)) throw new Error("Не удалось подтвердить сохранение схемы");
+    if (alreadyInSnapshot) {
+      // A full fallback may have replayed this draft over a later peer edit.
+      // The old receipt proves that only the still-unconfirmed intents remain.
+      await pull(false, true);
+    }
+    // Own edits are already in the visible native graph. Only a missed revision
+    // needs a pull; a consecutive durable ACK advances the baseline directly.
+    if (accepted && visibleLoaded && operation.sequence === accepted.sequence + 1) {
+      accepted = { ...accepted, sequence: operation.sequence, xml: null, operations: [], requiresSnapshot: false };
+    }
     savedStatus();
     if (queue.size === 0) visible.send("status", { modified: false, message: "Сохранено" });
     drain();
   }
 
   function drain(): void {
-    if (drainQueued || !queue.size || !editable() || !options.current().connected || validationBlocked) return;
+    if (drainQueued || !queue.size || !editable() || !ready()) return;
     drainQueued = true;
     schedule(async () => { drainQueued = false; await sendHead(); });
   }
@@ -294,9 +413,12 @@ function createController(options: {
       refreshQueued = true;
       schedule(async () => { refreshQueued = false; await pull(); });
     },
+    retry() {
+      queue.retry();
+      controller.refresh();
+    },
     permissionsChanged() {
-      if (options.current().readOnly) { permissionEpoch++; queue.revoke(); attempts.clear(); validationBlocked = false; update({ editable: false, preview: undefined, canDiscard: false }); }
-      else if (queue.size === 0) queue = createDiagramQueue();
+      if (options.current().readOnly) { permissionEpoch++; clearPending(); visibleLoaded = false; update({ editable: false, preview: undefined, canDiscard: false }); }
       controller.refresh();
     },
     editorEvent(event, isCanonical) {
@@ -336,23 +458,39 @@ function createController(options: {
           return;
         }
         queue.enqueue({ operationId: crypto.randomUUID(), patch: event.patch });
-        if (validationBlocked) return;
-        update({ message: options.current().connected ? "Сохранение…" : "Нет связи · Изменения ещё не сохранены", error: false });
+        if (!refusalMessage) update({ message: ready() ? "Сохранение…" : "Нет связи · Изменения ещё не сохранены", error: false });
         drain();
       }
     },
     export(format) {
       schedule(async () => {
-        await pull();
-        if (closed || !accepted || !options.current().active) return;
+        const proof = options.current().eventToken;
+        if (!canExport(proof)) return;
+        const snapshot = await readSnapshot();
+        if (!snapshot || !accepted || snapshot.diagramId !== accepted.diagramId || !canExport(proof)) return;
         update({ busy: true, message: "Подготавливаем файл…", error: false });
-        if (format === "drawio") download(new Blob([accepted.xml], { type: "application/xml;charset=utf-8" }), "interview-diagram.drawio");
+        if (format === "drawio") download(new Blob([snapshot.xml], { type: "application/xml;charset=utf-8" }), "interview-diagram.drawio");
         else {
-          await canonicalLoad(accepted.xml);
+          previewSequence = undefined;
+          await canonicalLoad(snapshot.xml);
           const result = await canonical.request("export", { format });
-          if (closed || !accepted || !options.current().active) return;
+          if (!accepted || !canExport(proof)) { update({ busy: false }); return; }
           if (typeof result.data !== "string") throw new Error("Не удалось подготовить файл схемы");
           download(imageBlob(result.data, format), `interview-diagram.${format}`);
+        }
+        update({ busy: false }); savedStatus();
+      });
+    },
+    exportDraft() {
+      schedule(async () => {
+        const proof = options.current().eventToken;
+        if (!canExport(proof)) return;
+        await pull();
+        if (!canExport(proof) || !editable() || !queue.size) return;
+        update({ busy: true });
+        const result = await visible.request("export", { format: "xml" });
+        if (canExport(proof) && editable()) {
+          download(new Blob([editorXml(result)], { type: "application/xml;charset=utf-8" }), "interview-diagram-draft.drawio");
         }
         update({ busy: false }); savedStatus();
       });
@@ -370,7 +508,7 @@ function createController(options: {
       else finish();
       return () => { cancelled = true; onRetired = undefined; };
     },
-    destroy() { closed = true; onRetired = undefined; permissionEpoch++; queue.revoke(); attempts.clear(); accepted = undefined; state = { ...initialState }; lifetime.abort(); visible.destroy(); canonical.destroy(); },
+    destroy() { closed = true; onRetired = undefined; permissionEpoch++; clearPending(); accepted = undefined; state = { ...initialState }; lifetime.abort(); visible.destroy(); canonical.destroy(); },
   };
   return controller;
 }
@@ -407,16 +545,22 @@ function MountedRoomDiagramPanel(props: RoomDiagramPanelProps & TaskCanvasLifecy
     const bridge = (source: Window, isCanonical: boolean) => createDrawioBridge({ source, origin: window.location.origin, post: (message, origin) => source.postMessage(message, origin), onEvent: (event) => controller.current?.editorEvent(event, isCanonical) });
     const visibleBridge = bridge(visibleWindow, false);
     const canonicalBridge = bridge(canonicalWindow, true);
+    let diffDocuments: ReturnType<typeof installDrawioDocumentDiff> | undefined;
     const session = createController({
       visible: visibleBridge, canonical: canonicalBridge, current: () => current.current, notify: setState, drawingColor,
       getPreviewOrigin: () => canonicalGraph.current ? diagramPreviewOrigin(canonicalGraph.current) : undefined,
+      diffDocuments(before, after) {
+        if (!diffDocuments) throw new Error("Редактор ещё подготавливает схему");
+        return diffDocuments(before, after);
+      },
       configureNativeEditor(isCanonical) {
         installDiagramCursorSurface(isCanonical ? canonicalWindow : visibleWindow, graph => {
           if (isCanonical) canonicalGraph.current = graph;
           else setCursorGraph(graph);
         });
         const applyColor = installDrawioDrawingDefaults(isCanonical ? canonicalWindow : visibleWindow, drawingColor);
-        if (!isCanonical) {
+        if (isCanonical) diffDocuments = installDrawioDocumentDiff(canonicalWindow);
+        else {
           applyAssignedColor.current = applyColor;
           installDrawioToolbarMenus(visibleWindow);
         }
@@ -453,7 +597,8 @@ function MountedRoomDiagramPanel(props: RoomDiagramPanelProps & TaskCanvasLifecy
       color={drawingColor} onApplyColor={props.active && state.loaded && !readonly && !state.busy && !state.accessDenied ? applyAssignedColor.current : undefined}
       nativeFormat="drawio" canDownload={props.active && state.loaded && !state.busy && !state.accessDenied && props.connected}
       onDownload={format => controller.current?.export(format)} status={state.message} error={state.error}>
-      {state.error && !state.canDiscard && <Button onClick={() => { if (state.loaded) controller.current?.refresh(); else { setState(initialState); setRetry(value => value + 1); } }}>Повторить</Button>}
+      {state.error && !state.accessDenied && <Button onClick={() => { if (state.loaded) controller.current?.retry(); else { setState(initialState); setRetry(value => value + 1); } }}>Повторить</Button>}
+      {state.canDiscard && state.editable && props.connected && <Button onClick={() => controller.current?.exportDraft()} disabled={state.busy}>Скачать черновик</Button>}
       {state.canDiscard && <Button onClick={() => setConfirmDiscard(true)}>Вернуться к сохранённой схеме</Button>}
     </RoomCanvasToolbar>
     {state.presentationOnly && <p className={styles.notice}>Настройки вида холста действуют в этой вкладке. Фигуры и наброски сохраняются для всех.</p>}

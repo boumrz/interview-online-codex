@@ -884,6 +884,77 @@ test('доска сохраняет native canvas между четырьмя р
   } finally { await browser.close(); }
 });
 
+test('после первого снимка доска передаёт только изменённые элементы', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await participant(browser, room, true);
+    await mode(owner.page, 'Доска');
+    await saved(owner.page);
+    await stroke(owner.page, -120);
+    const before = await waitScene(room, state => visibleElements(state).length === 1);
+    await saved(owner.page);
+    const previousId = visibleElements(before)[0].id;
+    const candidate = await participant(browser, room);
+    await saved(candidate.page);
+    const received = candidate.page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith('/whiteboard')
+        && Number(url.searchParams.get('afterSequence')) >= before.sequence && response.ok();
+    });
+    await stroke(owner.page, 120);
+    const delta = await (await received).json();
+    assert.equal(delta.isDelta, true);
+    assert.equal(delta.elements.length, 1);
+    assert.notEqual(delta.elements[0].id, previousId);
+    const full = await waitScene(room, state => visibleElements(state).length === 2);
+    assert.ok(visibleElements(full).some(element => element.id === previousId));
+    assert.ok(visibleElements(full).some(element => element.id === delta.elements[0].id));
+  } finally { await browser.close(); }
+});
+
+test('после отказа сохранения доска повторяет черновик и сохраняет работу обоих участников', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await participant(browser, room, true);
+    const candidate = await participant(browser, room);
+    await mode(owner.page, 'Доска');
+    await Promise.all([saved(owner.page), saved(candidate.page)]);
+    const original = await canvas(owner.page).elementHandle();
+
+    const routePattern = '**/whiteboard/changes?*';
+    await owner.page.route(routePattern, route => route.fulfill({
+      status: 422, contentType: 'application/json', body: JSON.stringify({ code: 'WHITEBOARD_SCENE_LIMIT' }),
+    }));
+    await stroke(owner.page, -160);
+    const retry = panel(owner.page).getByRole('button', { name: 'Повторить', exact: true });
+    await retry.waitFor();
+    assert.equal(visibleElements(await snapshot(room)).length, 0);
+    const downloading = owner.page.waitForEvent('download');
+    await panel(owner.page).getByRole('button', { name: 'Скачать черновик', exact: true }).click();
+    const bytes = [];
+    for await (const chunk of await (await downloading).createReadStream()) bytes.push(chunk);
+    assert.equal(visibleElements(JSON.parse(Buffer.concat(bytes).toString('utf8'))).length, 1);
+
+    await stroke(candidate.page, 75);
+    const peer = await waitScene(room, state => visibleElements(state).length === 1);
+    const peerId = visibleElements(peer)[0].id;
+    await retry.waitFor();
+    await owner.page.unroute(routePattern);
+    await retry.click();
+    const recovered = await waitScene(room, state => visibleElements(state).length === 2);
+    await saved(owner.page);
+    assert.ok(visibleElements(recovered).some(element => element.id === peerId));
+    assert.equal(await original.evaluate(element => element.isConnected), true);
+
+    await stroke(owner.page, -40);
+    const final = await waitScene(room, state => visibleElements(state).length === 3);
+    await saved(owner.page);
+    assert.ok(visibleElements(recovered).every(previous => visibleElements(final).some(element => element.id === previous.id)));
+  } finally { await browser.close(); }
+});
+
 test('постоянный отказ доски сохраняет ввод до явного подтверждения восстановления', async () => {
   const browser = await chromium.launch({ headless: true });
   try {
@@ -897,7 +968,7 @@ test('постоянный отказ доски сохраняет ввод д�
     await stroke(owner.page, 130);
     const reset = panel(owner.page).getByRole('button', { name: 'Вернуться к сохранённой доске', exact: true });
     await reset.waitFor();
-    const errorStatus = panel(owner.page).getByRole('status').filter({ hasText: /отклонено/i });
+    const errorStatus = panel(owner.page).getByRole('status').filter({ hasText: /отклонен/i });
     const errorBox = await errorStatus.boundingBox();
     assert.ok(errorBox && errorBox.width > 1 && errorBox.height > 1, 'a rejected save displays its error');
     assert.equal((await snapshot(room)).sequence, canonical.sequence);

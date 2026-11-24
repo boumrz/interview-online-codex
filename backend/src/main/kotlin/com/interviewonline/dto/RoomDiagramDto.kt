@@ -7,7 +7,7 @@ data class RoomDiagramChangeRequest(
     val diagramId: String,
     val operationId: String,
     val baseSequence: Long,
-    val xml: String,
+    val xml: String? = null,
     val patch: JsonNode? = null,
     val checksum: String? = null,
 )
@@ -28,7 +28,8 @@ data class RoomDiagramChangedDto(val diagramId: String, val sequence: Long, val 
 data class RoomDiagramDto(
     val diagramId: String,
     val sequence: Long,
-    val xml: String,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val xml: String?,
     val canEdit: Boolean,
     val taskId: String?,
     val operations: List<RoomDiagramOperationDto> = emptyList(),

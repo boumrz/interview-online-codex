@@ -22,7 +22,7 @@ async function until(condition: () => boolean, label: string) {
   assert.equal(condition(), true, label);
 }
 const pause = () => new Promise(resolve => setTimeout(resolve, 25));
-type Request = { method: string; taskId: string | null; knownFileIds?: string[]; headers: Headers; body?: WhiteboardChange; rawBody?: string; signal?: AbortSignal | null };
+type Request = { method: string; taskId: string | null; afterSequence: number | null; knownFileIds?: string[]; headers: Headers; body?: WhiteboardChange; rawBody?: string; signal?: AbortSignal | null };
 
 function harness(options: { throttleMs?: number; taskId?: string | null } = {}) {
   let connection: WhiteboardConnection = { inviteCode: "room", taskId: options.taskId ?? null, sessionId: "session", ownerToken: "owner", authToken: "auth", eventToken: "proof", connected: true, readOnly: false };
@@ -30,7 +30,7 @@ function harness(options: { throttleMs?: number; taskId?: string | null } = {}) 
   let saved = snapshot();
   const requests: Request[] = [];
   const states: WhiteboardState[] = [];
-  const scenes: Array<{ snapshot: WhiteboardSnapshot; force: boolean }> = [];
+  const scenes: Array<{ snapshot: WhiteboardSnapshot; force: boolean; delta?: WhiteboardSnapshot }> = [];
   const receipts = new Map<string, object>();
   let intercept: ((request: Request) => Promise<Response> | Response | undefined) | undefined;
   const accept = (request: Request) => {
@@ -45,16 +45,18 @@ function harness(options: { throttleMs?: number; taskId?: string | null } = {}) 
     return Response.json(receipt);
   };
   const fetcher: typeof fetch = async (url, init) => {
-    const requestedTask = new URL(String(url), "http://localhost").searchParams.get("taskId");
+    const query = new URL(String(url), "http://localhost").searchParams;
+    const requestedTask = query.get("taskId");
+    const afterSequence = query.has("afterSequence") ? Number(query.get("afterSequence")) : null;
     const knownFileIds = new URL(String(url), "http://localhost").searchParams.get("knownFileIds")?.split(",").filter(Boolean) ?? [];
-    const request: Request = { method: init?.method ?? "GET", taskId: requestedTask, knownFileIds, headers: new Headers(init?.headers), signal: init?.signal };
+    const request: Request = { method: init?.method ?? "GET", taskId: requestedTask, afterSequence, knownFileIds, headers: new Headers(init?.headers), signal: init?.signal };
     if (typeof init?.body === "string") { request.rawBody = init.body; request.body = JSON.parse(init.body) as WhiteboardChange; }
     requests.push(request);
     const intercepted = intercept?.(request);
     if (intercepted) return intercepted;
     return request.method === "POST" ? accept(request) : Response.json({ ...saved, taskId, files: Object.fromEntries(Object.entries(saved.files).filter(([id]) => !knownFileIds.includes(id))) });
   };
-  const session = createWhiteboardSession({ current: () => connection, onState: state => states.push(state), onScene: (snapshot, force) => scenes.push({ snapshot, force }), fetch: fetcher, throttleMs: options.throttleMs ?? 0 });
+  const session = createWhiteboardSession({ current: () => connection, onState: state => states.push(state), onScene: (snapshot, force, delta?: WhiteboardSnapshot) => scenes.push(delta ? { snapshot, force, delta } : { snapshot, force }), fetch: fetcher, throttleMs: options.throttleMs ?? 0 });
   return {
     session, requests, states, scenes, accept,
     get state() { return states.at(-1)!; },
@@ -164,14 +166,20 @@ test("a disconnected image is retained in memory and retries its original bytes 
   } finally { h.session.destroy(); }
 });
 
-test("an image with missing file data blocks locally without posting a broken document", async () => {
+test("an image waiting for local file data does not block another stroke", async () => {
   const h = harness();
   try {
     await h.load();
-    h.session.observe([rasterElement()]);
-    await pause();
-    assert.equal(h.state.canDiscard, true);
-    assert.equal(h.posts.length, 0);
+    const raster = rasterElement();
+    const stroke = element("independent-stroke");
+    h.session.observe([raster, stroke]);
+    await until(() => h.state.canDiscard && h.saved.elements.some(item => item.id === stroke.id), "save the unrelated stroke");
+    assert.equal(h.posts.length, 1);
+    assert.deepEqual(h.posts[0]?.body?.elements.map(item => item.id), [stroke.id]);
+    assert.equal(h.session.hasUnsavedChanges(), true);
+    h.session.observe([raster, stroke], { picture: rasterFile() });
+    await h.settled();
+    assert.deepEqual(h.saved.elements.map(item => item.id), [stroke.id, raster.id]);
   } finally { h.session.destroy(); }
 });
 
@@ -453,22 +461,95 @@ test("readonly transition clears pending history and read revocation clears the 
   } finally { h.session.destroy(); }
 });
 
-test("permanent validation refusal retains the draft until explicit reset", async () => {
+test("a rejected stroke stays in the draft while other strokes save, and explicit retry recovers it", async () => {
   const h = harness();
   try {
     await h.load();
-    h.intercept = request => request.method === "POST" ? new Response(null, { status: 400 }) : undefined;
-    h.session.observe([element("draft")]);
-    await until(() => h.state.canDiscard, "invalid draft becomes recoverable by explicit discard");
+    const rejected = element("draft");
+    const second = element("in-same-batch");
+    const third = element("after-rejection");
+    h.intercept = request => request.body?.elements.some(item => item.id === rejected.id)
+      ? Response.json({ code: "WHITEBOARD_INVALID_DOCUMENT" }, { status: 400 }) : undefined;
+    h.session.observe([rejected, second]);
+    await until(() => h.state.canDiscard && h.saved.elements.some(item => item.id === second.id), "isolate the rejected version and save its valid neighbor");
     assert.equal(h.state.pending, 1);
-    h.session.retry(); await pause();
-    assert.equal(h.posts.length, 1, "retry does not resubmit a known rejected draft");
+    assert.equal(h.state.editable, true);
+    h.session.observe([rejected, second, third]);
+    await until(() => h.saved.elements.some(item => item.id === third.id), "save newer work without dropping the draft");
+    assert.equal(h.state.pending, 1);
+    assert.equal(h.state.error, true);
+    assert.equal(h.session.hasUnsavedChanges(), true);
+    const rejectedAttempts = h.posts.filter(post => post.body?.elements.some(item => item.id === rejected.id));
+    h.session.refresh();
+    await pause();
+    assert.equal(h.posts.filter(post => post.body?.elements.some(item => item.id === rejected.id)).length, rejectedAttempts.length);
     h.intercept = undefined;
-    h.session.reset(); await h.settled();
-    assert.deepEqual(h.scenes.at(-1)?.snapshot.elements, []);
-    assert.equal(h.scenes.at(-1)?.force, true);
-    h.session.observe([element("after-reset")]); await h.settled();
-    assert.equal(h.saved.elements[0]?.id, "after-reset");
+    h.session.retry();
+    await h.settled();
+    assert.deepEqual(h.saved.elements.map(item => item.id).sort(), [rejected.id, second.id, third.id].sort());
+    assert.notEqual(h.posts.at(-1)?.body?.operationId, rejectedAttempts.at(-1)?.body?.operationId);
+    assert.equal(h.scenes.some(scene => scene.force && scene.snapshot.sequence > 0), false);
+  } finally { h.session.destroy(); }
+});
+
+test("a corrected version of a rejected element automatically resumes saving", async () => {
+  const h = harness();
+  try {
+    await h.load();
+    h.intercept = request => request.body?.elements.some(item => item.id === "draft" && item.version === 1)
+      ? Response.json({ code: "WHITEBOARD_INVALID_DOCUMENT" }, { status: 400 }) : undefined;
+    h.session.observe([element("draft")]);
+    await until(() => h.state.canDiscard, "initial refusal");
+    h.session.observe([element("draft", 2)]);
+    await h.settled();
+    assert.deepEqual(h.saved.elements.map(item => [item.id, item.version]), [["draft", 2]]);
+    assert.equal(h.posts.length, 2);
+  } finally { h.session.destroy(); }
+});
+
+test("a late rejection of an older version does not quarantine the newer local edit", async () => {
+  const h = harness();
+  let refuse: (() => void) | undefined;
+  try {
+    await h.load();
+    h.intercept = request => request.body?.elements[0]?.version === 1
+      ? new Promise(resolve => { refuse = () => resolve(Response.json({ code: "WHITEBOARD_INVALID_DOCUMENT" }, { status: 400 })); })
+      : undefined;
+    h.session.observe([element("draft")]);
+    await until(() => refuse !== undefined, "old version POST starts");
+    h.session.observe([element("draft", 2)]);
+    refuse!();
+    await h.settled();
+    assert.equal(h.saved.elements[0]?.version, 2);
+    assert.deepEqual(h.posts.map(post => post.body?.elements[0]?.version), [1, 2]);
+  } finally { h.session.destroy(); }
+});
+
+test("a scene-capacity rejection waits for a newer scene and resumes when a peer frees space", async () => {
+  const h = harness();
+  try {
+    const existing = element("old-stroke");
+    h.saved = snapshot([existing], 1);
+    await h.load();
+    h.intercept = request => request.method === "POST" && h.saved.elements.some(item => item.id === existing.id && !item.isDeleted)
+      ? Response.json({ code: "WHITEBOARD_SCENE_LIMIT" }, { status: 422 }) : undefined;
+    h.session.observe([existing, element("retained-draft")]);
+    await until(() => h.state.canDiscard, "draft waits for capacity");
+    assert.match(h.state.message, /лимит/i);
+    h.session.refresh();
+    await pause();
+    assert.equal(h.posts.length, 1, "the same revision does not trigger the rejected operation again");
+    const peer = element("unrelated-peer");
+    h.saved = snapshot([existing, peer], 2);
+    h.session.refresh();
+    await until(() => h.session.getSnapshot()?.sequence === 2, "receive an unrelated peer edit");
+    await pause();
+    assert.equal(h.posts.length, 1, "growth does not retry a capacity-rejected version");
+    h.saved = snapshot([element(existing.id, 2, { isDeleted: true }), peer], 3);
+    h.session.refresh();
+    await h.settled();
+    assert.equal(h.posts.length, 2);
+    assert.deepEqual(h.saved.elements.map(item => [item.id, item.isDeleted]), [[existing.id, true], [peer.id, false], ["retained-draft", false]]);
   } finally { h.session.destroy(); }
 });
 
@@ -494,10 +575,24 @@ test("batches fit the UTF-8 request budget and a single oversized element retain
     for (const request of h.posts) assert.ok(new TextEncoder().encode(request.rawBody).byteLength <= 480 * 1024);
     assert.equal(h.saved.elements.length, 700);
     const before = h.posts.length;
-    h.session.observe([element("too-large", 1, { text: "x".repeat(500 * 1024) })]);
+    h.session.observe([element("too-large", 1, { text: "x".repeat(2_000_000) })]);
     await until(() => h.state.canDiscard, "oversized element is retained rather than silently truncated");
     assert.equal(h.state.pending, 1);
     assert.equal(h.posts.length, before);
+  } finally { h.session.destroy(); }
+});
+
+test("a long native stroke saves as one element above the normal batch budget", async () => {
+  const h = harness();
+  try {
+    await h.load();
+    const points = Array.from({ length: 18_000 }, (_, index) => [index * 0.02451238368, Math.sin(index) * 18]);
+    h.session.observe([element("long", 1, { points }), element("short")]);
+    await h.settled();
+    assert.equal(h.posts.length, 2);
+    assert.ok(new TextEncoder().encode(h.posts[0]?.rawBody).byteLength > 480 * 1024);
+    assert.deepEqual(h.posts[0]?.body?.elements[0]?.points, points);
+    assert.deepEqual(h.posts[1]?.body?.elements.map(item => item.id), ["short"]);
   } finally { h.session.destroy(); }
 });
 
@@ -591,6 +686,59 @@ test("a late readonly GET from the old capability cannot discard the renewed ses
   } finally { h.session.destroy(); }
 });
 
+test("draft export requires a confirmed current proof and closes on revocation", async () => {
+  const h = harness({ taskId: "draft-task" });
+  let confirmRenewedProof: (() => void) | undefined;
+  let finishStaleBody: (() => void) | undefined;
+  try {
+    await h.load();
+    h.intercept = request => request.method === "POST"
+      ? Response.json({ code: "WHITEBOARD_INVALID_DOCUMENT" }, { status: 400 }) : undefined;
+    h.session.observe([element("draft")]);
+    await until(() => h.state.canDiscard, "local draft stays after refusal");
+    assert.equal(h.state.canExportDraft, true);
+    assert.equal(h.session.canExportDraft(), true);
+
+    h.intercept = () => new Response(new ReadableStream({
+      start(controller) {
+        finishStaleBody = () => {
+          finishStaleBody = undefined;
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ code: "ROOM_EVENT_CAPABILITY_STALE" })));
+          controller.close();
+        };
+      },
+    }), { status: 403 });
+    h.session.refresh();
+    await until(() => finishStaleBody !== undefined && !h.state.canExportDraft, "draft export closes while the reason body is still arriving");
+    assert.equal(h.session.canExportDraft(), false);
+    finishStaleBody!();
+    await until(() => /восстанавливаем/i.test(h.state.message), "server rejects the current proof while the browser still sees a connection");
+    assert.equal(h.connection.connected, true);
+    assert.equal(h.state.canExportDraft, false);
+    assert.equal(h.session.canExportDraft(), false);
+    assert.equal(h.session.hasUnsavedChanges(), true);
+
+    h.connection = { ...h.connection, eventToken: "renewed-proof" };
+    h.intercept = request => request.method === "GET" && !confirmRenewedProof
+      ? new Promise(resolve => { confirmRenewedProof = () => resolve(Response.json({ ...h.saved, taskId: request.taskId })); })
+      : undefined;
+    h.session.refresh();
+    await until(() => confirmRenewedProof !== undefined, "read for the renewed proof is still in flight");
+    assert.equal(h.state.canExportDraft, false);
+    assert.equal(h.session.canExportDraft(), false);
+    confirmRenewedProof!();
+    await until(() => h.state.canExportDraft, "same-task read confirms the renewed proof");
+    assert.equal(h.session.canExportDraft(), true);
+
+    h.intercept = () => new Response(null, { status: 403 });
+    h.session.refresh();
+    await until(() => h.state.accessDenied, "room read access is revoked");
+    assert.equal(h.state.canExportDraft, false);
+    assert.equal(h.session.canExportDraft(), false);
+    assert.equal(h.session.hasUnsavedChanges(), false);
+  } finally { h.session.destroy(); finishStaleBody?.(); }
+});
+
 test("server-stale capability before browser reconnect preserves the attempt and stops same-proof retries", async () => {
   const h = harness();
   try {
@@ -669,5 +817,47 @@ test("coalescing a newer pending version preserves its data without redundant sa
     h.connection = { ...h.connection, connected: true };
     h.session.refresh(); await h.settled();
     assert.equal(h.posts[0]?.body?.elements[0]?.version, 3);
+  } finally { h.session.destroy(); }
+});
+
+
+test("requests only changed elements after first load and retains the full scene locally", async () => {
+  const h = harness();
+  try {
+    h.saved = snapshot([element("unchanged"), element("removed")], 11);
+    await h.load();
+    assert.equal(h.requests[0]?.afterSequence, null);
+    const deleted = element("removed", 2, { isDeleted: true });
+    const added = element("added");
+    h.intercept = request => request.method === "GET" ? Response.json({
+      ...snapshot([deleted, added], 13), taskId: null, isDelta: true,
+    }) : undefined;
+    h.session.refresh();
+    await until(() => h.session.getSnapshot()?.sequence === 13, "delta catches up across skipped events");
+    assert.equal(h.requests.at(-1)?.afterSequence, 11);
+    assert.deepEqual(h.session.getSnapshot()?.elements, [element("unchanged"), deleted, added]);
+    assert.deepEqual(h.scenes.at(-1)?.delta?.elements, [deleted, added]);
+    assert.equal(h.scenes.at(-1)?.force, false);
+    h.intercept = request => request.method === "GET" ? Response.json({
+      ...snapshot([], 13), taskId: null, isDelta: true,
+    }) : undefined;
+    const sceneCalls = h.scenes.length;
+    h.session.refresh();
+    await pause();
+    assert.equal(h.requests.at(-1)?.afterSequence, 13);
+    assert.equal(h.scenes.length, sceneCalls, "empty delta leaves the native scene alone");
+  } finally { h.session.destroy(); }
+});
+
+test("reset requests a full snapshot and replaces visible local elements", async () => {
+  const h = harness();
+  try {
+    h.saved = snapshot([element("saved")], 5);
+    await h.load();
+    h.session.reset();
+    await h.settled();
+    assert.equal(h.requests.at(-1)?.afterSequence, null);
+    assert.equal(h.scenes.at(-1)?.force, true);
+    assert.deepEqual(h.scenes.at(-1)?.snapshot.elements, [element("saved")]);
   } finally { h.session.destroy(); }
 });

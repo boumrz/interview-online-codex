@@ -13,6 +13,11 @@ test("defensively parses a native snapshot with pressure and retained deletion t
   assert.deepEqual(parseAck({ boardId: "board", sequence: 2, operationId: "operation" }), { boardId: "board", sequence: 2, operationId: "operation" });
 });
 
+test("large rooms load scenes above the former element ceiling", () => {
+  const elements = Array.from({ length: 5_001 }, (_, index) => element({ id: `stroke-${index}` }));
+  assert.equal(parseSnapshot(snapshot({ elements })).elements.length, elements.length);
+});
+
 test("malformed snapshots, unsafe numbers and non-drawing elements fail before entering the editor", () => {
   for (const input of [null, snapshot({ sequence: -1 }), snapshot({ sequence: 2 ** 54 }), snapshot({ canEdit: "true" }), snapshot({ boardId: "" }), snapshot({ elements: [element(), element()] }), snapshot({ elements: [element({ type: "image" })] }), snapshot({ elements: [element({ link: "javascript:alert(1)" })] }), snapshot({ elements: [element({ x: Infinity })] }), snapshot({ elements: [element({ version: 1.1 })] }), snapshot({ elements: [element({ versionNonce: -1 })] }), snapshot({ elements: [element({ isDeleted: "false" })] }), snapshot({ elements: [element({ points: [[NaN, 0]] })] })]) {
     assert.throws(() => parseSnapshot(input));

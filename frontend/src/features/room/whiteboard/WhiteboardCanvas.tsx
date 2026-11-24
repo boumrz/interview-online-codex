@@ -42,10 +42,10 @@ function isCopiedScene(text: string): boolean {
   } catch { return false; }
 }
 
-function restoreScene(elements: readonly WhiteboardElement[]) {
+function restoreScene(elements: readonly WhiteboardElement[], repairBindings = true) {
   // The server validates native element JSON. The SDK boundary restores its
   // defaults, ordering and bindings before anything is rendered or reconciled.
-  return restoreElements(elements as readonly ExcalidrawElement[], null, { repairBindings: true });
+  return restoreElements(elements as readonly ExcalidrawElement[], null, { repairBindings });
 }
 
 // Protocol validation establishes the native SDK's nominal file ID/data URL
@@ -245,10 +245,11 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
     const handle: WhiteboardCanvasHandle = {
       flushLocalChanges() { observeElements(sdk.getSceneElementsIncludingDeleted()); },
       setDrawingColor,
-      applyScene(snapshot, replaceLocal) {
+      applyScene(snapshot, replaceLocal, partial = false) {
         if (replaceLocal) cancelImports();
         sdk.addFiles(Object.values(nativeFiles(snapshot.files)));
-        const restored = restoreScene(snapshot.elements);
+        // References to unchanged elements remain valid in a partial response.
+        const restored = restoreScene(snapshot.elements, !partial);
         // RemoteExcalidrawElement is an SDK provenance brand, not serialized
         // data. This is the sole boundary assigning that brand to server data.
         const current = sdk.getSceneElementsIncludingDeleted();
@@ -267,6 +268,11 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
         cancelImports();
         sdk.updateScene({ elements: [], captureUpdate: CaptureUpdateAction.NEVER });
         sdk.history.clear();
+      },
+      exportDraft() {
+        const elements = sdk.getSceneElements();
+        const appState = { ...sdk.getAppState(), exportBackground: true, exportWithDarkMode: false, viewBackgroundColor: "#ffffff" };
+        return new Blob([serializeAsJSON(elements, appState, sdk.getFiles(), "local")], { type: "application/json" });
       },
       async exportSnapshot(snapshot, format) {
         const elements = restoreScene(snapshot.elements);

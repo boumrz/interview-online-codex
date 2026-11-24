@@ -482,6 +482,296 @@ test('поздний отказ старого подключения не уд�
   }
 });
 
+test('отказ текущего event proof удерживает отправку до нового подключения и сохраняет черновик', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await openParticipant(browser, room, true);
+    const candidate = await openParticipant(browser, room);
+    await chooseMode(owner.page, 'Редактор диаграмм');
+    const ownerFrame = await editorFrame(owner.page);
+    const frame = await editorFrame(candidate.page);
+    const requests = [];
+    await candidate.page.route('**/diagram/changes?*', async route => {
+      const request = route.request();
+      requests.push({ proof: request.headers()['x-room-event-token'], body: request.postData() });
+      if (requests.length === 1) {
+        await route.fulfill({ status: 403, json: { code: 'ROOM_EVENT_CAPABILITY_STALE' } });
+      } else {
+        await route.continue();
+      }
+    });
+
+    await insertBlock(frame, 'DuringStaleProof');
+    await diagramPanel(candidate.page).getByRole('status').filter({ hasText: 'Восстанавливаем подключение' }).waitFor();
+    await insertBlock(frame, 'QueuedBeforeRenewal', 260);
+    await diagramPanel(candidate.page).getByRole('status').filter({ hasText: 'Нет связи' }).waitFor();
+    assert.equal(requests.length, 1, 'the rejected proof cannot send queued or retry traffic');
+    await waitForBlocks(frame, ['DuringStaleProof', 'QueuedBeforeRenewal']);
+
+    await candidate.page.evaluate(() => window.__diagramSources.at(-1).dispatchEvent(new Event('error')));
+    await waitForBlocks(ownerFrame, ['DuringStaleProof', 'QueuedBeforeRenewal']);
+    await candidate.page.getByText('Сохранено', { exact: true }).waitFor();
+    assert.equal(requests[1].body, requests[0].body, 'an uncertain attempt retains its exact bytes');
+    assert.notEqual(requests[1].proof, requests[0].proof);
+    assert.match((await confirmedDiagram(room)).xml, /QueuedBeforeRenewal/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('параллельная вставка после одной фигуры сохраняет серверный порядок у обоих участников', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await openParticipant(browser, room, true);
+    const candidate = await openParticipant(browser, room);
+    await chooseMode(owner.page, 'Редактор диаграмм');
+    const first = await editorFrame(owner.page);
+    const second = await editorFrame(candidate.page);
+    await insertBlock(first, 'Anchor');
+    await waitForBlocks(second, ['Anchor']);
+
+    let releasePost;
+    const release = new Promise(resolve => { releasePost = resolve; });
+    let seenPost;
+    const intercepted = new Promise(resolve => { seenPost = resolve; });
+    let held = false;
+    await candidate.page.route('**/diagram/changes?*', async route => {
+      if (!held) { held = true; seenPost(); await release; }
+      await route.continue();
+    });
+    await insertBlock(second, 'CandidateAfterAnchor', 440);
+    await intercepted;
+    try {
+      const ownerCommit = owner.page.waitForResponse(response =>
+        new URL(response.url()).pathname.endsWith('/diagram/changes') && response.status() === 200);
+      await insertBlock(first, 'OwnerAfterAnchor', 250);
+      await ownerCommit;
+      assert.match((await confirmedDiagram(room)).xml, /OwnerAfterAnchor/);
+    } finally { releasePost(); }
+
+    const blocks = ['Anchor', 'OwnerAfterAnchor', 'CandidateAfterAnchor'];
+    await Promise.all([waitForBlocks(first, blocks), waitForBlocks(second, blocks)]);
+    await candidate.page.getByText('Сохранено', { exact: true }).waitFor();
+    const order = frame => frame.evaluate(() =>
+      window.__interhubTestUi.editor.graph.getDefaultParent().children.map(cell => cell.value));
+    const observed = await Promise.all([order(first), order(second)]);
+    await candidate.page.reload({ waitUntil: 'domcontentloaded' });
+    const reloaded = await editorFrame(candidate.page);
+    await waitForBlocks(reloaded, blocks);
+    const canonical = await order(reloaded);
+    assert.deepEqual(observed, [canonical, canonical]);
+  } finally { await browser.close(); }
+});
+
+test('поздняя квитанция после восстановления снимка оставляет более новое перемещение', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await openParticipant(browser, room, true);
+    const candidate = await openParticipant(browser, room);
+    await chooseMode(owner.page, 'Редактор диаграмм');
+    const first = await editorFrame(owner.page);
+    const second = await editorFrame(candidate.page);
+    await insertBlock(first, 'Shared');
+    await waitForBlocks(second, ['Shared']);
+    const changed = (page, status = 200) => page.waitForResponse(response =>
+      new URL(response.url()).pathname.endsWith('/diagram/changes') && response.status() === status);
+    const move = (frame, x) => frame.evaluate(x => {
+      const graph = window.__interhubTestUi.editor.graph;
+      const cell = graph.getDefaultParent().children[0];
+      const geometry = cell.geometry.clone();
+      geometry.x = x;
+      graph.getModel().setGeometry(cell, geometry);
+    }, x);
+    let markCommitted;
+    const committed = new Promise(resolve => { markCommitted = resolve; });
+    let unhold;
+    const held = new Promise(resolve => { unhold = resolve; });
+    let lost = false;
+    let snapshotFallback = false;
+    let releaseRecovery;
+    const recovery = new Promise(resolve => { releaseRecovery = resolve; });
+    const recoveryRequested = candidate.page.waitForRequest(request => {
+      const url = new URL(request.url());
+      return snapshotFallback && url.pathname.endsWith('/diagram') && !url.searchParams.has('afterSequence');
+    });
+    await candidate.page.route('**/diagram/changes?*', async route => {
+      if (lost) return route.continue();
+      lost = true;
+      const saved = await route.fetch();
+      assert.equal(saved.status(), 200);
+      markCommitted();
+      await held;
+      return route.abort('failed');
+    });
+    await candidate.page.route('**/diagram?*', async route => {
+      const url = new URL(route.request().url());
+      if (!snapshotFallback) return route.continue();
+      if (!url.searchParams.has('afterSequence')) {
+        await recovery;
+        return route.continue();
+      }
+      url.searchParams.delete('afterSequence');
+      url.searchParams.delete('delta');
+      const saved = await route.fetch({ url: url.toString() });
+      return route.fulfill({ response: saved, json: { ...(await saved.json()), requiresSnapshot: true } });
+    });
+    const currentLease = await candidate.page.evaluate(() => window.__diagramCurrentLeaseState);
+    await move(second, 100);
+    await committed;
+    try {
+      await first.waitForFunction(() => window.__interhubTestUi.editor.graph.getDefaultParent().children[0].geometry.x === 100);
+      const ownerSaved = changed(owner.page);
+      await move(first, 200);
+      await ownerSaved;
+      snapshotFallback = true;
+      await candidate.page.evaluate(() => window.__diagramSources.at(-1).dispatchEvent(new Event('error')));
+      await candidate.page.waitForFunction(lease => window.__diagramCurrentLeaseState > lease, currentLease);
+    } finally { unhold(); }
+    try {
+      await recoveryRequested;
+      await insertBlock(second, 'DuringRecovery', 380);
+    } finally { releaseRecovery(); }
+    await Promise.all([waitForBlocks(first, ['Shared', 'DuringRecovery']), waitForBlocks(second, ['Shared', 'DuringRecovery'])]);
+    await second.waitForFunction(() => window.__interhubTestUi.editor.graph.getDefaultParent().children.find(cell => cell.value === 'Shared').geometry.x === 200);
+    await candidate.page.getByText('Сохранено', { exact: true }).waitFor();
+    const { xml } = await confirmedDiagram(room);
+    assert.match(xml, /x="200"/);
+    assert.match(xml, /DuringRecovery/);
+  } finally { await browser.close(); }
+});
+
+test('после первого снимка диаграмма передаёт только правки между участниками', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await openParticipant(browser, room, true);
+    const candidate = await openParticipant(browser, room);
+    await chooseMode(owner.page, 'Редактор диаграмм');
+    const first = await editorFrame(owner.page);
+    const second = await editorFrame(candidate.page);
+    const posted = owner.page.waitForResponse(response =>
+      new URL(response.url()).pathname.endsWith('/diagram/changes') && response.status() === 200);
+    const received = candidate.page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith('/diagram') && url.searchParams.get('delta') === 'true' && response.ok();
+    });
+    await insertBlock(first, 'DeltaOnly');
+    const ack = await posted;
+    assert.equal(Object.hasOwn(ack.request().postDataJSON(), 'xml'), false);
+    assert.equal(Object.hasOwn(await ack.json(), 'xml'), false);
+    const update = await (await received).json();
+    assert.equal(Object.hasOwn(update, 'xml'), false);
+    assert.equal(update.operations.length, 1);
+    assert.match(JSON.stringify(update.operations[0].patch), /DeltaOnly/);
+    assert.equal(Object.hasOwn(update.operations[0], 'xml'), false);
+    await waitForBlocks(second, ['DeltaOnly']);
+    await candidate.page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForBlocks(await editorFrame(candidate.page), ['DeltaOnly']);
+  } finally { await browser.close(); }
+});
+
+test('сетевой сбой и несколько новых версий сервера сохраняют правки обоих авторов', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await openParticipant(browser, room, true);
+    const candidate = await openParticipant(browser, room);
+    await chooseMode(owner.page, 'Редактор диаграмм');
+    const frame = await editorFrame(owner.page);
+    const peer = await editorFrame(candidate.page);
+    const attempts = [];
+    await owner.page.route('**/diagram/changes?*', async route => {
+      const request = route.request();
+      attempts.push({ body: request.postData(), ...request.postDataJSON() });
+      if (attempts.length === 1) {
+        await route.abort('connectionreset');
+        return;
+      }
+      if (attempts.length <= 3) {
+        const label = attempts.length === 2 ? 'PeerFirst' : 'PeerSecond';
+        const persisted = candidate.page.waitForResponse(response =>
+          new URL(response.url()).pathname.endsWith('/diagram/changes') && response.status() === 200);
+        await insertBlock(peer, label, attempts.length * 180);
+        await persisted;
+      }
+      await route.continue();
+    });
+    await insertBlock(frame, 'Retried');
+    await Promise.all([waitForBlocks(frame, ['Retried', 'PeerFirst', 'PeerSecond']), waitForBlocks(peer, ['Retried', 'PeerFirst', 'PeerSecond'])]);
+    await owner.page.getByText('Сохранено', { exact: true }).waitFor();
+    assert.equal(attempts.length, 4);
+    assert.equal(attempts[1].body, attempts[0].body, 'uncertain network failure reuses the original body');
+    assert.deepEqual(attempts.map(attempt => attempt.baseSequence), [0, 0, 1, 2]);
+    assert.equal(new Set(attempts.map(attempt => attempt.operationId)).size, 1, 'an unchanged intent keeps its identity through CAS rebases');
+    assert.match((await confirmedDiagram(room)).xml, /Retried/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('после отказа сохранения схема применяет исправленный черновик поверх правок второго участника', async () => {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const room = await createRoom();
+    const owner = await openParticipant(browser, room, true);
+    const candidate = await openParticipant(browser, room);
+    await chooseMode(owner.page, 'Редактор диаграмм');
+    const frame = await editorFrame(owner.page);
+    const peer = await editorFrame(candidate.page);
+
+    await owner.page.route('**/diagram/changes?*', route => {
+      const body = route.request().postDataJSON();
+      if (!JSON.stringify(body.patch).includes('NeedsRemoval')) return route.continue();
+      return route.fulfill({
+        status: 422, contentType: 'application/json', body: JSON.stringify({ code: 'DIAGRAM_SCENE_LIMIT' }),
+      });
+    });
+    const rejection = () => owner.page.waitForResponse(response =>
+      new URL(response.url()).pathname.endsWith('/diagram/changes') && response.status() === 422);
+    let refused = rejection();
+    await insertBlock(frame, 'NeedsRemoval', 60);
+    await refused;
+    const retry = diagramPanel(owner.page).getByRole('button', { name: 'Повторить', exact: true });
+    await retry.waitFor();
+    refused = rejection();
+    await insertBlock(frame, 'KeptDraft', 260);
+    await refused;
+    await retry.waitFor();
+    assert.doesNotMatch((await confirmedDiagram(room)).xml, /NeedsRemoval|KeptDraft/);
+
+    const downloading = owner.page.waitForEvent('download');
+    await diagramPanel(owner.page).getByRole('button', { name: 'Скачать черновик', exact: true }).click();
+    const bytes = [];
+    for await (const chunk of await (await downloading).createReadStream()) bytes.push(chunk);
+    const draft = Buffer.concat(bytes).toString('utf8');
+    assert.match(draft, /NeedsRemoval/);
+    assert.match(draft, /KeptDraft/);
+
+    const peerPersisted = candidate.page.waitForResponse(response =>
+      new URL(response.url()).pathname.endsWith('/diagram/changes') && response.status() === 200);
+    await insertBlock(peer, 'PeerSaved', 460);
+    await peerPersisted;
+    await candidate.page.getByText('Сохранено', { exact: true }).waitFor();
+    assert.match((await confirmedDiagram(room)).xml, /PeerSaved/);
+
+    await frame.evaluate(() => {
+      const graph = window.__interhubTestUi.editor.graph;
+      graph.removeCells(graph.getDefaultParent().children.filter(cell => cell.value === 'NeedsRemoval'));
+    });
+    await Promise.all([waitForBlocks(frame, ['KeptDraft', 'PeerSaved']), waitForBlocks(peer, ['KeptDraft', 'PeerSaved'])]);
+    await owner.page.getByText('Сохранено', { exact: true }).waitFor();
+    const { xml } = await confirmedDiagram(room);
+    assert.match(xml, /KeptDraft/);
+    assert.match(xml, /PeerSaved/);
+    assert.doesNotMatch(xml, /NeedsRemoval/);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('отклонённое изменение сохраняет черновик до явного возврата к сохранённой схеме', async () => {
   const browser = await chromium.launch({ headless: true });
   try {

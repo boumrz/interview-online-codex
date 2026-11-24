@@ -5,9 +5,10 @@ import type { WhiteboardElement, WhiteboardFiles, WhiteboardSnapshot } from "./w
 export type WhiteboardExportFormat = "excalidraw" | "png" | "svg";
 export type WhiteboardCanvasHandle = {
   flushLocalChanges(): void;
-  applyScene(snapshot: WhiteboardSnapshot, replaceLocal: boolean): void;
+  applyScene(snapshot: WhiteboardSnapshot, replaceLocal: boolean, partial?: boolean): void;
   setDrawingColor(color: string): void;
   clear(): void;
+  exportDraft(): Blob;
   exportSnapshot(snapshot: WhiteboardSnapshot, format: WhiteboardExportFormat): Promise<Blob>;
 };
 export type WhiteboardCanvasProps = {

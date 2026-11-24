@@ -33,9 +33,13 @@ class RoomWhiteboardService(
     transactionManager: PlatformTransactionManager,
 ) {
     private val transaction = TransactionTemplate(transactionManager)
+    private val boards = RoomWhiteboardStore(jdbc, mapper)
     data class Credentials(val user: User?, val ownerToken: String?, val interviewerToken: String?, val eventToken: String?, val sessionId: String?)
 
-    fun get(inviteCode: String, credentials: Credentials, requestedTaskId: String?, knownFileIds: String? = null): RoomWhiteboardDto {
+    fun get(
+        inviteCode: String, credentials: Credentials, requestedTaskId: String?,
+        knownFileIds: String? = null, afterSequence: Long? = null,
+    ): RoomWhiteboardDto {
         storage.requireSupported()
         return requireNotNull(transaction.execute {
             val room = rooms.lockForSharedReadByInviteCode(inviteCode) ?: throw missingRoom()
@@ -46,8 +50,27 @@ class RoomWhiteboardService(
             val role = liveRole ?: accessService.resolveAccess(room, credentials.user, credentials.ownerToken, credentials.interviewerToken).role
             val taskId = canvasTaskScope.resolve(room, requestedTaskId, role.canManageRoom)
             val known = validator.knownFileIds(knownFileIds)
-            val current = snapshot(room, taskId)
-            current.copy(canEdit = liveRole != null && canEdit(room, role), files = current.files.filterKeys { it !in known })
+            if (afterSequence != null && afterSequence < 0) throw ApiException(
+                HttpStatus.BAD_REQUEST, "Некорректная последовательность доски", code = "WHITEBOARD_INVALID_SEQUENCE",
+            )
+            val stored = boards.find(requireNotNull(room.id), taskId)
+            val boardId = stored?.id ?: emptyBoardId(room, taskId)
+            val sequence = stored?.sequence ?: 0L
+            val editable = liveRole != null && canEdit(room, role)
+            if (afterSequence != null && afterSequence > sequence) throw conflict(sequence)
+            if (stored == null || afterSequence == sequence) {
+                return@execute RoomWhiteboardDto(boardId, sequence, emptyList(), editable, taskId, isDelta = afterSequence != null)
+            }
+            val deltaSince = stored.deltaSince
+            if (deltaSince == null) {
+                val legacy = boards.legacy(boardId)
+                return@execute RoomWhiteboardDto(boardId, sequence, legacy.elements, editable, taskId, legacy.files.filterKeys { it !in known })
+            }
+            val delta = afterSequence?.takeIf { it >= deltaSince }
+            val elements = boards.readElements(boardId, delta)
+            val referenced = delta?.let { validator.imageReferences(elements) - known }
+            val files = boards.readFiles(boardId, include = referenced, exclude = known)
+            RoomWhiteboardDto(boardId, sequence, elements, editable, taskId, files, isDelta = delta != null)
         })
     }
 
@@ -65,8 +88,11 @@ class RoomWhiteboardService(
             if (room.status == "frozen") throw ApiException(HttpStatus.CONFLICT, "Комната недоступна для изменений", code = "ROOM_FROZEN")
             if (!canEdit(room, role)) throw ApiException(HttpStatus.FORBIDDEN, "Интервью доступно только для просмотра", code = "ROOM_READ_ONLY")
             val taskId = canvasTaskScope.resolve(room, requestedTaskId, role.canManageRoom)
-            val current = snapshot(room, taskId)
-            if (request.boardId != current.boardId) throw ApiException(HttpStatus.CONFLICT, "Доска относится к другой задаче или комнате", code = "WHITEBOARD_DOCUMENT_MISMATCH")
+            val roomId = requireNotNull(room.id)
+            val stored = boards.find(roomId, taskId)
+            val boardId = stored?.id ?: emptyBoardId(room, taskId)
+            val sequence = stored?.sequence ?: 0L
+            if (request.boardId != boardId) throw ApiException(HttpStatus.CONFLICT, "Доска относится к другой задаче или комнате", code = "WHITEBOARD_DOCUMENT_MISMATCH")
             // Empty files preserve the pre-image request identity, including receipts
             // written before V41. Nonempty asset bytes remain part of retry identity.
             val intentNode = mapper.valueToTree<com.fasterxml.jackson.databind.node.ObjectNode>(request)
@@ -74,50 +100,63 @@ class RoomWhiteboardService(
             val intent = mapper.writeValueAsString(validator.canonical(intentNode))
             val fingerprint = MessageDigest.getInstance("SHA-256").digest("$sessionId\n$intent".toByteArray(StandardCharsets.UTF_8)).joinToString("") { "%02x".format(it) }
             val receipt = jdbc.query("SELECT sequence,fingerprint FROM room_whiteboard_operations WHERE board_id=? AND operation_id=?",
-                { result, _ -> result.getLong("sequence") to result.getString("fingerprint") }, current.boardId, request.operationId).firstOrNull()
+                { result, _ -> result.getLong("sequence") to result.getString("fingerprint") }, boardId, request.operationId).firstOrNull()
             if (receipt != null) {
                 if (receipt.second != fingerprint) throw ApiException(HttpStatus.CONFLICT, "Идентификатор изменения уже использован", code = "WHITEBOARD_OPERATION_REUSED")
-                return@execute Triple(RoomWhiteboardOperationDto(current.boardId, receipt.first, request.operationId, taskId), false, null)
+                return@execute Triple(RoomWhiteboardOperationDto(boardId, receipt.first, request.operationId, taskId), false, null)
             }
-            if (request.baseSequence > current.sequence || current.sequence == Long.MAX_VALUE) throw conflict(current.sequence)
-            val merged = current.elements.associateByTo(linkedMapOf()) { it.path("id").asText() }
-            var changed = false
+            if (request.baseSequence > sequence || sequence == Long.MAX_VALUE) throw conflict(sequence)
+            val legacy = stored?.takeIf { it.deltaSince == null }?.let { boards.legacy(boardId) }
+            val prior = legacy?.measured?.associateBy { it.id }
+                ?: boards.findElements(boardId, request.elements.map { it.path("id").asText() })
+            val accepted = mutableListOf<WhiteboardStoredElement>()
             var visibleEdit = false
             val initialSample = actor.freedraw.get()
             var pendingSample = initialSample
             request.elements.forEach { incoming ->
-                val previous = merged[incoming.path("id").asText()]
+                val previous = prior[incoming.path("id").asText()]?.node
                 if (previous == null || wins(incoming, previous)) {
-                    merged[incoming.path("id").asText()] = incoming
-                    changed = true
+                    accepted.add(boards.measure(incoming))
                     if (!role.canManageRoom) {
-                        val continuing = previous != null && pendingSample == strokeSample(current.boardId, previous) &&
+                        val continuing = previous != null && pendingSample == strokeSample(boardId, previous) &&
                             onlySamplingChanged(previous, incoming)
                         if (!continuing && changesVisibleElement(previous, incoming)) visibleEdit = true
                         val unfinished = incoming.path("type").asText() == "freedraw" &&
                             !incoming.path("isDeleted").asBoolean() && !incoming.hasNonNull("lastCommittedPoint")
                         if ((previous == null && unfinished) || pendingSample?.elementId == incoming.path("id").asText()) {
-                            pendingSample = if (unfinished && (previous == null || continuing)) strokeSample(current.boardId, incoming) else null
+                            pendingSample = if (unfinished && (previous == null || continuing)) strokeSample(boardId, incoming) else null
                         }
                     }
                 }
             }
-            val elements = merged.values.toList()
-            val files = validator.mergeFiles(current.files, request.files, elements)
-            validator.validateScene(elements, files)
-            val next = current.sequence + if (changed) 1 else 0
+            val acceptedNodes = accepted.map { it.node }
+            val referenced = if (legacy == null || accepted.isEmpty()) validator.imageReferences(acceptedNodes) else {
+                val changedIds = accepted.mapTo(mutableSetOf()) { it.id }
+                validator.imageReferences(legacy.elements.filter { it.path("id").asText() !in changedIds } + acceptedNodes)
+            }
+            val present = legacy?.files?.keys ?: boards.findFileIds(boardId, referenced)
+            val repeatedFiles = if (request.files.isEmpty()) emptyMap()
+                else legacy?.files ?: boards.readFiles(boardId, include = request.files.keys)
+            val newFiles = validator.newFiles(repeatedFiles, request.files, referenced)
+            validator.requireAssets(referenced, present + newFiles.keys)
+            val changed = accepted.isNotEmpty()
+            val next = sequence + if (changed) 1 else 0
             if (changed) {
-                // Assets are append-only. Most strokes change no IDs, so leave the
-                // existing TOAST value untouched rather than reserializing image bytes.
-                if (files.size == current.files.size) jdbc.update("""INSERT INTO room_whiteboards(room_id,task_id,id,sequence,elements) VALUES (?,?,?,?,?)
-                    ON CONFLICT (room_id,task_id) DO UPDATE SET sequence=EXCLUDED.sequence,elements=EXCLUDED.elements,updated_at=CURRENT_TIMESTAMP""".trimIndent(),
-                    room.id, taskId, current.boardId, next, mapper.writeValueAsString(elements))
-                else jdbc.update("""INSERT INTO room_whiteboards(room_id,task_id,id,sequence,elements,files) VALUES (?,?,?,?,?,?)
-                    ON CONFLICT (room_id,task_id) DO UPDATE SET sequence=EXCLUDED.sequence,elements=EXCLUDED.elements,files=EXCLUDED.files,updated_at=CURRENT_TIMESTAMP""".trimIndent(),
-                    room.id, taskId, current.boardId, next, mapper.writeValueAsString(elements), mapper.writeValueAsString(files))
+                val baseline = if (legacy != null) {
+                    val images = WhiteboardUsage(files = legacy.files.size, fileBytes = legacy.files.values.sumOf(validator::decodedFileSize))
+                    legacy.measured.fold(images) { usage, element -> usage.adjust(element, 1) }
+                } else stored?.usage ?: WhiteboardUsage()
+                val used = accepted.fold(baseline) { usage, element ->
+                    val previous = prior[element.id]
+                    (if (previous != null) usage.adjust(previous, -1) else usage).adjust(element, 1)
+                }
+                val usage = used.copy(files = used.files + newFiles.size,
+                    fileBytes = used.fileBytes + newFiles.values.sumOf(validator::decodedFileSize))
+                validator.validateUsage(usage)
+                boards.write(roomId, taskId, boardId, next, stored?.deltaSince ?: sequence, usage, accepted, newFiles, legacy)
             }
             jdbc.update("INSERT INTO room_whiteboard_operations(room_id,board_id,operation_id,sequence,fingerprint) VALUES (?,?,?,?,?)",
-                room.id, current.boardId, request.operationId, next, fingerprint)
+                room.id, boardId, request.operationId, next, fingerprint)
             // Connection-local only: after a reconnect or an intervening edit, record uncertain changes.
             if (pendingSample != initialSample) {
                 val committedSample = pendingSample
@@ -128,7 +167,7 @@ class RoomWhiteboardService(
                 })
             }
             val activity = if (visibleEdit) collaboration.recordCanvasActivity(room, actor, CollaborationService.CanvasActivity.WHITEBOARD_EDIT) else null
-            Triple(RoomWhiteboardOperationDto(current.boardId, next, request.operationId, taskId), changed, activity)
+            Triple(RoomWhiteboardOperationDto(boardId, next, request.operationId, taskId), changed, activity)
         })
         // Publishing occurs after the transaction, room lock and DB connection
         // have been released; slow SSE clients cannot hold a write transaction.
@@ -176,13 +215,9 @@ class RoomWhiteboardService(
         return incomingVersion > previousVersion || (incomingVersion == previousVersion && incoming.path("versionNonce").asLong() < previous.path("versionNonce").asLong())
     }
 
-    private fun snapshot(room: Room, taskId: String?): RoomWhiteboardDto {
-        val stored = jdbc.query("SELECT id,sequence,elements,files FROM room_whiteboards WHERE room_id=? AND task_id IS NOT DISTINCT FROM ?",
-            { result, _ -> RoomWhiteboardDto(result.getString("id"), result.getLong("sequence"), mapper.readTree(result.getString("elements")).toList(), false, taskId, mapper.readTree(result.getString("files")).fields().asSequence().associate { it.key to it.value }) },
-            room.id, taskId).firstOrNull()
-        if (stored != null) return stored
+    private fun emptyBoardId(room: Room, taskId: String?): String {
         val seed = if (taskId == null) "room-whiteboard:${room.id}" else "room-whiteboard:${room.id}:task:$taskId"
-        return RoomWhiteboardDto(UUID.nameUUIDFromBytes(seed.toByteArray(StandardCharsets.UTF_8)).toString(), 0, emptyList(), false, taskId)
+        return UUID.nameUUIDFromBytes(seed.toByteArray(StandardCharsets.UTF_8)).toString()
     }
 
     private fun canEdit(room: Room, role: RoomAccessService.RoomRole) = room.status != "frozen" && room.archivedAt == null && (room.status != "finished" || role.canManageRoom)

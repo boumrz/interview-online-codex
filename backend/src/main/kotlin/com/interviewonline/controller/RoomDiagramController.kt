@@ -25,12 +25,13 @@ class RoomDiagramController(
         @PathVariable inviteCode: String,
         @RequestParam(required = false) sessionId: String?,
         @RequestParam(required = false) afterSequence: Long?,
+        @RequestParam(defaultValue = "false") delta: Boolean,
         @RequestParam(required = false) taskId: String?,
         @RequestHeader("Authorization", required = false) authorization: String?,
         @RequestHeader("X-Room-Owner-Token", required = false) ownerToken: String?,
         @RequestHeader("X-Room-Interviewer-Token", required = false) interviewerToken: String?,
         @RequestHeader("X-Room-Event-Token", required = false) eventToken: String?,
-    ) = privateResponse(diagrams.get(inviteCode, credentials(authorization, ownerToken, interviewerToken, eventToken, sessionId), afterSequence, taskId))
+    ) = privateResponse(diagrams.get(inviteCode, credentials(authorization, ownerToken, interviewerToken, eventToken, sessionId), afterSequence, taskId, delta))
 
     @PostMapping("/changes")
     fun change(

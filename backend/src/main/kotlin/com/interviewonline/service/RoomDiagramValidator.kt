@@ -24,19 +24,46 @@ import javax.xml.parsers.DocumentBuilderFactory
 /** Validates both inputs that the native editor will parse: baseline and patch. */
 @Component
 class RoomDiagramValidator(private val mapper: ObjectMapper) {
-    private class Budget {
+    private class Budget(
+        val onLimit: () -> Nothing,
+        val validatedStencils: MutableMap<String, Int> = mutableMapOf(),
+    ) {
         var inflatedBytes = 0
-        val validatedStencils = mutableMapOf<String, Int>()
     }
 
     fun validate(request: RoomDiagramChangeRequest): Element? {
         if (runCatching { UUID.fromString(request.operationId) }.isFailure || request.operationId.length != 36 ||
             runCatching { UUID.fromString(request.diagramId) }.isFailure || request.diagramId.length != 36 ||
-            request.baseSequence < 0 || request.xml.isBlank() || bytes(request.xml) > MAX_XML_BYTES ||
-            (request.checksum?.length ?: 0) > 128
-        ) reject("Некорректное изменение схемы или превышен размер документа")
-        val budget = Budget()
-        val document = parseXml(request.xml, maxElements = 50_000, maxDepth = 64)
+            request.baseSequence < 0 || (request.checksum?.length ?: 0) > 128 ||
+            (request.xml == null && request.patch == null) || request.xml?.isBlank() == true
+        ) reject("Некорректное изменение схемы")
+        val budget = Budget(::sceneLimit)
+        val cells = request.xml?.let { xml ->
+            if (bytes(xml) > MAX_XML_BYTES) sceneLimit()
+            val document = parsePatchBaseline(xml)
+            validateDocument(document, budget)
+            cellRoot(document)
+        }
+        request.patch?.let { validatePatch(it, Budget(::changeLimit, budget.validatedStencils)) }
+        return cells
+    }
+
+    internal fun parsePatchBaseline(xml: String): Document {
+        // The stored snapshot has already passed UTF-8 validation. This
+        // character guard avoids allocating another byte copy on every edit.
+        if (xml.length > MAX_XML_BYTES) sceneLimit()
+        return parseXml(xml, MAX_XML_ELEMENTS, maxDepth = 64, onElementLimit = ::sceneLimit)
+    }
+
+    internal fun parsePatchFragment(xml: String, maxElements: Int, maxDepth: Int): Document =
+        parseXml(xml, maxElements, maxDepth)
+
+    internal fun validatePatchedScene(xml: String, document: Document) {
+        if (bytes(xml) > MAX_XML_BYTES || document.getElementsByTagName("*").length > MAX_XML_ELEMENTS) sceneLimit()
+        validateDocument(document, Budget(::sceneLimit))
+    }
+
+    private fun validateDocument(document: Document, budget: Budget) {
         if (document.documentElement.tagName != "mxfile") reject("Нужен несжатый документ draw.io")
         val pages = elements(document.documentElement)
         if (pages.size != 1 || pages[0].tagName != "diagram" || pages[0].getAttribute("id") != PAGE_ID) {
@@ -45,16 +72,14 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
         val page = pages[0]
         val models = elements(page)
         if (models.size != 1 || models[0].tagName != "mxGraphModel" || hasText(page)) reject("Нужна несжатая страница схемы")
-        if (document.getElementsByTagName("mxCell").length > 5_000) reject("Превышен лимит элементов схемы")
+        if (document.getElementsByTagName("mxCell").length > MAX_CELLS) sceneLimit()
         validateCellIds(models[0])
         validateStyles(document, budget)
-        request.patch?.let { validatePatch(it, budget) }
-        return cellRoot(document)
     }
 
     /** Compare only graph content. Native zoom, pan, editor attributes and XML layout are local details. */
     fun cellsChanged(previousXml: String, proposed: Element?): Boolean {
-        val previous = cellRoot(parseXml(previousXml, maxElements = 50_000, maxDepth = 64))
+        val previous = cellRoot(parseXml(previousXml, MAX_XML_ELEMENTS, maxDepth = 64))
         return if (previous == null) proposed != null else !previous.isEqualNode(proposed)
     }
 
@@ -86,6 +111,7 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
                 val id = entry.getAttribute("id")
                 identifier(id)
                 if (!ids.add(id)) reject("Повторяющийся идентификатор элемента схемы")
+                if (ids.size > MAX_CELLS) sceneLimit()
                 if (entry.tagName != "mxCell") {
                     elements(entry).filter { it.tagName == "mxCell" && it.hasAttribute("id") }.forEach { inner ->
                         val innerId = inner.getAttribute("id")
@@ -99,8 +125,8 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
 
     private fun validatePatch(patch: JsonNode, budget: Budget) {
         if (!patch.isObject) reject("Некорректное изменение схемы")
-        jsonBudget(patch)
-        if (mapper.writeValueAsBytes(patch).size > MAX_PATCH_BYTES) reject("Некорректное изменение схемы")
+        jsonBudget(patch, maxValues = MAX_PATCH_VALUES, onValueLimit = ::changeLimit)
+        if (mapper.writeValueAsBytes(patch).size > MAX_PATCH_BYTES) changeLimit()
         keys(patch, setOf("u"))
         patch.get("u")?.let { pages ->
             if (!pages.isObject || pages.size() > 1) reject("Некорректные страницы изменения")
@@ -122,14 +148,16 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
         if (!cells.isObject) reject("Некорректное изменение элементов")
         keys(cells, setOf("u", "i", "r"))
         cells.get("u")?.let { updates ->
-            if (!updates.isObject || updates.size() > 5_000) reject("Некорректные изменения элементов")
+            if (!updates.isObject) reject("Некорректные изменения элементов")
+            if (updates.size() > MAX_CELLS) changeLimit()
             updates.fields().forEachRemaining { (id, update) ->
                 identifier(id)
                 validateCell(update, false, budget)
             }
         }
         cells.get("i")?.let { inserts ->
-            if (!inserts.isArray || inserts.size() > 5_000) reject("Некорректные новые элементы")
+            if (!inserts.isArray) reject("Некорректные новые элементы")
+            if (inserts.size() > MAX_CELLS) changeLimit()
             val ids = mutableSetOf<String>()
             inserts.forEach { cell ->
                 validateCell(cell, true, budget)
@@ -137,7 +165,8 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
             }
         }
         cells.get("r")?.let { removals ->
-            if (!removals.isArray || removals.size() > 5_000) reject("Некорректное удаление элементов")
+            if (!removals.isArray) reject("Некорректное удаление элементов")
+            if (removals.size() > MAX_CELLS) changeLimit()
             removals.forEach { if (!it.isTextual) reject("Некорректный идентификатор элемента") else identifier(it.asText()) }
         }
     }
@@ -209,12 +238,12 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
             val encoded = shape.substring(8, shape.length - 1)
             val cost = budget.validatedStencils[encoded] ?: validateStencil(encoded).also { budget.validatedStencils[encoded] = it }
             budget.inflatedBytes += cost
-            if (budget.inflatedBytes > MAX_STENCILS_TOTAL_BYTES) reject("Превышен лимит свободных рисунков схемы")
+            if (budget.inflatedBytes > MAX_STENCILS_TOTAL_BYTES) budget.onLimit()
         }
     }
 
     private fun validateStencil(encoded: String): Int {
-        if (encoded.length > MAX_PATCH_BYTES) reject("Превышен размер рисунка схемы")
+        if (encoded.length > MAX_ENCODED_STENCIL_CHARS) reject("Превышен размер рисунка схемы")
         try {
             val compressed = Base64.getDecoder().decode(encoded)
             val inflater = Inflater(true)
@@ -244,7 +273,12 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
         } catch (_: Exception) { reject("Некорректный рисунок схемы") }
     }
 
-    private fun parseXml(xml: String, maxElements: Int, maxDepth: Int): Document {
+    private fun parseXml(
+        xml: String,
+        maxElements: Int,
+        maxDepth: Int,
+        onElementLimit: () -> Nothing = { reject("Превышен лимит элементов XML") },
+    ): Document {
         try {
             val factory = DocumentBuilderFactory.newInstance()
             factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
@@ -262,19 +296,24 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
                 override fun fatalError(exception: SAXParseException) { throw exception }
             })
             val document = builder.parse(InputSource(StringReader(xml)))
-            if (document.getElementsByTagName("*").length > maxElements) reject("Превышен лимит элементов XML")
+            if (document.getElementsByTagName("*").length > maxElements) onElementLimit()
             return document
         } catch (exception: ApiException) { throw exception
         } catch (_: Exception) { reject("Некорректный XML схемы") }
     }
 
-    private fun jsonBudget(root: JsonNode) {
+    private fun jsonBudget(
+        root: JsonNode,
+        maxValues: Int = 25_000,
+        onValueLimit: () -> Nothing = { reject("Превышен лимит структуры изменения") },
+    ) {
         val pending = ArrayDeque<Pair<JsonNode, Int>>()
         pending.add(root to 0)
         var count = 0
         while (pending.isNotEmpty()) {
             val (node, depth) = pending.removeLast()
-            if (++count > 25_000 || depth > 24) reject("Превышен лимит структуры изменения")
+            if (++count > maxValues) onValueLimit()
+            if (depth > 24) reject("Превышен лимит структуры изменения")
             if (node.isObject) node.fieldNames().forEachRemaining(::identifier)
             if (node.isContainerNode) node.forEach { pending.add(it to depth + 1) }
         }
@@ -294,14 +333,22 @@ class RoomDiagramValidator(private val mapper: ObjectMapper) {
     }
     private fun bytes(value: String) = value.toByteArray(StandardCharsets.UTF_8).size
     private fun reject(message: String): Nothing = throw ApiException(HttpStatus.BAD_REQUEST, message, code = "DIAGRAM_INVALID_DOCUMENT")
+    private fun sceneLimit(): Nothing = throw ApiException(HttpStatus.UNPROCESSABLE_ENTITY,
+        "Схема достигла предела размера. Уменьшите схему и повторите сохранение.", code = "DIAGRAM_SCENE_LIMIT")
+    private fun changeLimit(): Nothing = throw ApiException(HttpStatus.UNPROCESSABLE_ENTITY,
+        "Изменение схемы слишком большое. Уменьшите его и повторите сохранение.", code = "DIAGRAM_CHANGE_LIMIT")
 
     private companion object {
         val GRAPH_CONTAINERS = setOf("root", "mxCell", "mxGeometry", "mxPoint", "mxRectangle", "Array")
         const val PAGE_ID = "room-diagram"
-        const val MAX_XML_BYTES = 2_000_000
-        const val MAX_PATCH_BYTES = 250_000
+        const val MAX_XML_BYTES = 8_000_000
+        const val MAX_XML_ELEMENTS = 200_000
+        const val MAX_CELLS = 20_000
+        const val MAX_PATCH_BYTES = 2_000_000
+        const val MAX_PATCH_VALUES = 250_000
+        const val MAX_ENCODED_STENCIL_CHARS = 250_000
         const val MAX_STENCIL_INFLATED_BYTES = 262_144
-        const val MAX_STENCILS_TOTAL_BYTES = 2_000_000
+        const val MAX_STENCILS_TOTAL_BYTES = 16_000_000
         val CELL_FIELDS = setOf("id", "parent", "source", "target", "previous", "vertex", "edge", "connectable", "collapsed", "visible", "style", "geometry", "xmlValue", "value")
         val STENCIL_COMMANDS = setOf("shape", "foreground", "background", "path", "move", "line", "quad", "curve", "arc", "close", "stroke", "fill", "fillstroke", "strokecolor", "fillcolor", "strokewidth", "linejoin", "linecap", "alpha", "dashpattern", "dashed", "save", "restore", "rect", "ellipse", "roundrect")
     }
