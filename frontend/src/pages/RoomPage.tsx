@@ -6575,8 +6575,8 @@ function CandidateLayout({
   return (
     <Box className={styles.candidateBody}>
       <Box className={styles.candidateMeta}>
-        <Group justify="space-between" align="center">
-          <Group>
+        <div className={styles.candidateMetaRow}>
+          <Group className={styles.candidateMetaTitle}>
             <ThemeIcon size={24} variant="light" color="gray">
               <IconUsers size={14} />
             </ThemeIcon>
@@ -6597,7 +6597,7 @@ function CandidateLayout({
           {onToggleSavedWhiteboard && <Button variant="light" size="sm" onClick={onToggleSavedWhiteboard}>
             {viewingSavedWhiteboard ? "К материалам интервью" : "Посмотреть доску"}
           </Button>}
-        </Group>
+        </div>
       </Box>
 
       <BriefingBoard

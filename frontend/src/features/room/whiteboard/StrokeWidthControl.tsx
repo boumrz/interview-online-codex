@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { DownOutlined } from "@ant-design/icons";
 import { Popover } from "antd";
 import { MAX_QUICK_STROKE_WIDTH_PX, MAX_STROKE_WIDTH_PX, MIN_QUICK_STROKE_WIDTH_PX, MIN_STROKE_WIDTH_PX, STROKE_WIDTH_PRESETS } from "./whiteboardStrokeWidth";
+import { formatWhiteboardZoom } from "./whiteboardViewport";
 import styles from "./WhiteboardTools.module.css";
 
 type Props = {
@@ -84,7 +85,7 @@ export function StrokeWidthControl({ width, color, zoom, onWidth }: Props) {
             onClick={() => apply(value)}>{value} px</button>)}
         </div>
         <p id={boundsId} className={styles.widthHint}>Вручную: {MIN_STROKE_WIDTH_PX}–{MAX_STROKE_WIDTH_PX} px</p>
-        <p className={styles.widthHint}>Число в px указано при 100%. Масштаб доски {Math.round(zoom * 100)}%.</p>
+        <p className={styles.widthHint}>Число в px указано при 100%. Масштаб доски {formatWhiteboardZoom(zoom)}.</p>
       </div>}
     >
       <button ref={trigger} type="button" className={styles.widthTrigger} title="Выбрать толщину линии"

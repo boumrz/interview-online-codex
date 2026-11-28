@@ -43,7 +43,8 @@ export function RoomCanvasToolbar<NativeFormat extends "drawio" | "excalidraw">(
   const expandLabel = expanded ? "Вернуться в комнату" : "На весь экран";
   const canvasLearningName = nativeFormat === "drawio" ? "diagram" : "whiteboard";
 
-  return <div className={styles.toolbar} role="group" aria-label="Действия с холстом"
+  return <div className={nativeFormat === "excalidraw" ? `${styles.toolbar} ${styles.boardToolbar}` : styles.toolbar}
+    role="group" aria-label="Действия с холстом"
     data-learning-anchor={nativeFormat === "drawio" ? "room-diagram-toolbar" : undefined}
     data-learning-interactive={nativeFormat === "drawio" ? "true" : undefined}>
     <div className={styles.actions}>

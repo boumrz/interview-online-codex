@@ -2140,6 +2140,13 @@
   gap: 6px;
 }
 
+.candidateMetaRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
 .mobileRoomTabs {
   display: none;
   width: 100%;
@@ -2299,6 +2306,22 @@
     height: 100%;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .candidateMeta {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 8px 10px;
+  }
+
+  .candidateMetaRow {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .candidateMetaTitle {
+    flex: 1 1 100%;
+    min-width: 0;
+    align-items: center;
   }
 
   .shellCandidate .candidatePanel,

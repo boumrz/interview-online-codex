@@ -51,6 +51,15 @@
   .caption { display: none; }
   .tool { padding: 0; }
 }
+@media (any-pointer: coarse) {
+  .tool, .color { min-width: 44px; min-height: 44px; }
+  @container (max-width: 1100px) {
+    .bar { gap: 4px; padding: 4px 6px; }
+    .caption { display: none; }
+    .tool { padding: 0; }
+    .color { margin-inline-start: 0; }
+  }
+}
 
 /* The pinned SDK has separate desktop and compact layouts. Keep its native
    history, viewport controls and text editor, replacing its authoring UI. */
@@ -65,6 +74,18 @@
 }
 .surface :global(.App-bottom-bar) { width: auto; right: auto; }
 .surface :global(.App-bottom-bar:not(:has([data-testid="button-undo"], .scroll-back-to-content))) { display: none; }
+
+/* The touch dock provides its own viewport commands. Keep native history. */
+.surface :global(.excalidraw--mobile .scroll-back-to-content),
+.surface :global(.excalidraw--mobile .App-bottom-bar:not(:has([data-testid="button-undo"]))) {
+  display: none;
+}
+@media (any-pointer: coarse) {
+  .surface :global(.zoom-actions), .surface :global(.scroll-back-to-content) { display: none; }
+}
+@container (max-width: 730px) {
+  .surface :global(.zoom-actions), .surface :global(.scroll-back-to-content) { display: none; }
+}
 
 .widthControl {
   display: inline-flex;
@@ -139,6 +160,10 @@
 .widthPresets button:hover { background: var(--app-surface-soft); }
 .widthPresets button[aria-pressed="true"] { border-color: var(--app-focus); background: var(--app-selected-bg); color: var(--app-selected-text); }
 .widthHint { margin: 10px 0 0; color: var(--app-muted); font-size: 12px; }
+
+@media (any-pointer: coarse) {
+  .widthTrigger, .widthNumberRow input, .widthPresets button { min-height: 44px; }
+}
 
 .fileInput { display: none; }
 .importMessage { padding: 6px 12px; font-size: 13px; color: var(--app-muted); }

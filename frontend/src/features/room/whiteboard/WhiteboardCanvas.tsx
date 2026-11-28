@@ -13,12 +13,14 @@ import { usePenHover } from "./usePenHover";
 import penHoverStyles from "./PenHover.module.css";
 import { imageDimensions, prepareWhiteboardImage } from "./whiteboardImages";
 import { WhiteboardTools } from "./WhiteboardTools";
+import { WhiteboardNavigation } from "./WhiteboardNavigation";
 import { DEFAULT_STROKE_WIDTH_PX, MAX_STROKE_WIDTH_PX, MIN_STROKE_WIDTH_PX, nativeStrokeWidth } from "./whiteboardStrokeWidth";
+import { stepWhiteboardZoom } from "./whiteboardViewport";
 import styles from "./WhiteboardTools.module.css";
 
 // Scope shortcuts to the visible tools. Text entry and normal browser shortcuts
 // keep their default behavior; only the SDK's canvas key handler is bypassed.
-function limitCanvasShortcuts(event: React.KeyboardEvent<HTMLDivElement>) {
+function handleCanvasShortcut(event: React.KeyboardEvent<HTMLDivElement>, togglePan?: () => void) {
   if (!(event.target instanceof HTMLElement) || event.target.closest("textarea, input, [contenteditable=true]")) return;
   const key = event.key.toLowerCase();
   if (event.ctrlKey || event.metaKey) {
@@ -26,6 +28,12 @@ function limitCanvasShortcuts(event: React.KeyboardEvent<HTMLDivElement>) {
     const physicalHistoryKey = !/^[a-z]$/.test(key) && (event.code === "KeyZ" || (!event.shiftKey && event.code === "KeyY"));
     if (!event.altKey && (physicalHistoryKey || key === "z" || (!event.shiftKey && ["a", "c", "v", "x", "y", "+", "=", "-", "0"].includes(key)))) return;
   } else if (!event.altKey) {
+    if (!event.shiftKey && key === "h" && togglePan) {
+      event.preventDefault();
+      event.stopPropagation();
+      togglePan();
+      return;
+    }
     if (["shift", "escape", "enter", "tab", " ", "delete", "backspace", "pageup", "pagedown"].includes(key) || key.startsWith("arrow")) return;
     if (!event.shiftKey && ["p", "v", "l", "r", "o", "t", "e"].includes(key)) return;
   }
@@ -70,6 +78,30 @@ function supportsStrokeWidth(tool: string): tool is keyof typeof initialWidths {
   return Object.hasOwn(initialWidths, tool);
 }
 
+function setViewportZoom(sdk: ExcalidrawImperativeAPI, nextZoom: number) {
+  const { width, height, scrollX, scrollY, zoom } = sdk.getAppState();
+  const centerDelta = (1 / nextZoom - 1 / zoom.value) / 2;
+  sdk.updateScene({
+    appState: { zoom: { value: nextZoom as AppState["zoom"]["value"] },
+      scrollX: scrollX + width * centerDelta, scrollY: scrollY + height * centerDelta },
+    captureUpdate: CaptureUpdateAction.NEVER,
+  });
+}
+
+function fitWhiteboard(sdk: ExcalidrawImperativeAPI, navigation: HTMLDivElement | null,
+  elements?: Parameters<ExcalidrawImperativeAPI["scrollToContent"]>[0]) {
+  const surface = navigation?.parentElement;
+  if (!navigation?.offsetHeight || !surface) {
+    sdk.scrollToContent(elements, { fitToViewport: true, animate: false });
+    return;
+  }
+  const { top, bottom } = surface.getBoundingClientRect();
+  const dockInset = Math.max(0, bottom - navigation.getBoundingClientRect().top + 8);
+  const bottomInset = Math.min(dockInset, Math.max(0, bottom - top - 64));
+  sdk.scrollToContent(elements, { fitToViewport: true, animate: false, viewportZoomFactor: 0.94, maxZoom: 1,
+    canvasOffsets: { bottom: bottomInset } });
+}
+
 export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingColor, cursors = [], onCursor, onReady, onChange }: WhiteboardCanvasProps) {
   const { mode } = useThemeMode();
   // Dark paper is a local view preference. Colors and raster bytes themselves
@@ -79,6 +111,8 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
   const callback = useRef(onChange); callback.current = onChange;
   const readyCallback = useRef(onReady); readyCallback.current = onReady;
   const sdkRef = useRef<ExcalidrawImperativeAPI | null>(null);
+  const navigationRef = useRef<HTMLDivElement>(null);
+  const toolBeforePan = useRef<Parameters<ExcalidrawImperativeAPI["setActiveTool"]>[0]>({ type: "freedraw", locked: true });
   const importGate = useRef({ active, readOnly, generation: 0 });
   if (importGate.current.active !== active || importGate.current.readOnly !== readOnly) {
     importGate.current = { active, readOnly, generation: importGate.current.generation + 1 };
@@ -107,6 +141,17 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
   }
   const getAppState = useCallback(() => sdkRef.current?.getAppState(), []);
   const { hostRef, previewRef, onAppStateChange } = usePenHover({ active, readOnly, getAppState });
+  const togglePan = () => {
+    const sdk = sdkRef.current;
+    if (!sdk) return;
+    const tool = sdk.getAppState().activeTool;
+    if (tool.type === "hand") {
+      sdk.setActiveTool(toolBeforePan.current);
+    } else {
+      toolBeforePan.current = tool;
+      sdk.setActiveTool({ type: "hand", locked: true });
+    }
+  };
   const clearCursor = () => {
     if (!pointer.current) return;
     pointer.current = null;
@@ -158,6 +203,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
     }
     setCursorView(previous => previous.width === view.width && previous.height === view.height && previous.scale === view.scale && previous.x === view.x && previous.y === view.y ? previous : view);
     const tool = appState.activeTool.type;
+    if (tool !== "hand") toolBeforePan.current = appState.activeTool;
     const width = supportsStrokeWidth(tool) ? widths.current[tool] : undefined;
     // Native keyboard shortcuts can switch the tool without touching our toolbar.
     if (width !== undefined && appState.currentItemStrokeWidth !== nativeStrokeWidth(tool, width)) {
@@ -285,7 +331,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
         if (replaceLocal || !unchanged) sdk.updateScene({ elements: next, captureUpdate: CaptureUpdateAction.NEVER });
         if (replaceLocal || firstScene) sdk.history.clear();
         if (firstScene && next.some(element => !element.isDeleted)) {
-          sdk.scrollToContent(next, { fitToViewport: true, animate: false });
+          fitWhiteboard(sdk, navigationRef.current, next);
         }
         firstScene = false;
       },
@@ -351,7 +397,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
       }} />
     {importing && active && !readOnly && <div className={styles.importMessage} role="status">Добавляем изображение…</div>}
     {importError && active && !readOnly && <div className={`${styles.importMessage} ${styles.importError}`} role="alert">{importError}</div>}
-    <div ref={hostRef} className={styles.surface} onKeyDownCapture={limitCanvasShortcuts} onPasteCapture={pasteOnCanvas}
+    <div ref={hostRef} className={styles.surface} onKeyDownCapture={event => handleCanvasShortcut(event, active && !readOnly ? togglePan : undefined)} onPasteCapture={pasteOnCanvas}
       onDragOverCapture={event => { event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = active && !readOnly ? "copy" : "none"; }}
       onDropCapture={event => {
         event.preventDefault(); event.stopPropagation();
@@ -419,6 +465,15 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
         }}
         UIOptions={{ tools: { image: false }, canvasActions: { clearCanvas: false, loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, changeViewBackgroundColor: false, toggleTheme: false } }}
       />
+      {active && <WhiteboardNavigation navigationRef={navigationRef} zoom={cursorView.scale} canFit={canClear}
+        panning={activeTool === "hand"} onTogglePan={readOnly ? undefined : togglePan}
+        onStep={direction => {
+          const sdk = sdkRef.current;
+          if (sdk) setViewportZoom(sdk, stepWhiteboardZoom(sdk.getAppState().zoom.value, direction));
+        }}
+        onReset={() => { const sdk = sdkRef.current; if (sdk) setViewportZoom(sdk, 1); }}
+        onFit={() => { const sdk = sdkRef.current; if (sdk) fitWhiteboard(sdk, navigationRef.current); }}
+      />}
       <CanvasCursors cursors={cursors} width={cursorView.width} height={cursorView.height} project={point => ({ x: point.x * cursorView.scale + cursorView.x, y: point.y * cursorView.scale + cursorView.y })} />
       <span ref={previewRef} className={penHoverStyles.preview} data-testid="whiteboard-pen-hover" aria-hidden="true" hidden />
     </div>

@@ -1,0 +1,58 @@
+.navigation {
+  position: absolute;
+  /* Keep navigation controls above collaborator cursor labels. */
+  z-index: 9;
+  inset-inline-end: calc(8px + env(safe-area-inset-right, 0px));
+  inset-block-end: calc(8px + env(safe-area-inset-bottom, 0px));
+  display: none;
+  flex-wrap: wrap;
+  gap: 2px;
+  max-inline-size: calc(100% - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  padding: 2px;
+  border: 1px solid var(--app-control-border);
+  border-radius: 10px;
+  color: var(--app-text);
+  background: var(--app-surface-elevated);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--app-text) 16%, transparent);
+}
+
+.command {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding-inline: 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.command:focus-visible { outline: 2px solid var(--app-focus); outline-offset: -2px; }
+.command[aria-pressed="true"] { background: var(--app-selected-bg); color: var(--app-selected-text); }
+.command:disabled { opacity: .45; cursor: default; }
+.scale { min-inline-size: 56px; font-variant-numeric: tabular-nums; }
+.fitLabel { display: none; }
+
+:global(.excalidraw--mobile) ~ .navigation { display: flex; }
+
+@media (hover: hover) {
+  .command:enabled:hover:not([aria-pressed="true"]) { background: var(--app-surface-soft); }
+}
+@media (any-pointer: coarse) {
+  .navigation { display: flex; }
+}
+@container (max-width: 730px) {
+  .navigation { display: flex; }
+}
+@container (min-width: 430px) {
+  .fitLabel { display: inline; }
+}
+@container (max-width: 360px) {
+  /* Keep the SDK history buttons reachable below the dock. */
+  .navigation[data-editable="true"] { inset-block-end: calc(64px + env(safe-area-inset-bottom, 0px)); }
+}
