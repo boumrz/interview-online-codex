@@ -20,6 +20,8 @@ class CandidateActivityHistoryController(
     private val authService: AuthService,
     private val historyService: CandidateActivityHistoryService,
 ) {
+    class CopyTextResponse(val text: String)
+
     @GetMapping
     fun history(
         @PathVariable inviteCode: String,
@@ -44,6 +46,25 @@ class CandidateActivityHistoryController(
             afterSequence = afterSequence?.let(::parseSequence),
             throughSequence = throughSequence?.let(::parseSequence),
         ))
+
+    @GetMapping("/{sourceEventId}/copy")
+    fun copyText(
+        @PathVariable inviteCode: String,
+        @PathVariable sourceEventId: String,
+        @RequestHeader("Authorization", required = false) authorization: String?,
+        @RequestHeader("X-Room-Owner-Token", required = false) ownerToken: String?,
+        @RequestHeader("X-Room-Interviewer-Token", required = false) interviewerToken: String?,
+        @RequestHeader("X-Room-Event-Token", required = false) eventToken: String?,
+    ): ResponseEntity<CopyTextResponse> = ResponseEntity.ok()
+        .cacheControl(CacheControl.noStore())
+        .body(CopyTextResponse(historyService.copyText(
+            inviteCode = inviteCode,
+            sourceEventId = sourceEventId,
+            user = authService.resolveUserByToken(authorization?.removePrefix("Bearer ")?.trim()),
+            ownerToken = ownerToken,
+            interviewerToken = interviewerToken,
+            eventToken = eventToken,
+        )))
 
     private fun parseSequence(value: String): Long = value.toLongOrNull() ?: invalidParameter()
     private fun invalidParameter(): Nothing = throw ApiException(HttpStatus.BAD_REQUEST, "Некорректные параметры истории активности")

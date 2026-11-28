@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Button, Flex, Typography } from "antd";
 import { DownloadOutlined } from "@ant-design/icons";
 import {
@@ -9,6 +9,7 @@ import {
   type ActivityTimelineGroup,
 } from "./activityTimelineProjection";
 import type { CandidateActivityHistory } from "./useCandidateActivityHistory";
+import { MAX_COPY_TEXT_LENGTH } from "./candidateKeys";
 
 type ActivityTimelineProps = {
   history: CandidateActivityHistory;
@@ -18,7 +19,69 @@ type ActivityTimelineProps = {
 const clock = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const formatTime = (timestamp: number) => clock.format(timestamp);
 
-function ActivityEventDetails({ group }: { group: ActivityTimelineGroup }) {
+type ReadCopyText = NonNullable<CandidateActivityHistory["readCopyText"]>;
+
+type CopyDetailsProps = {
+  sourceEventId: string;
+  copyLength: number;
+  readCopyText: ReadCopyText;
+};
+
+function ActivityCopyText({ sourceEventId, copyLength, readCopyText }: CopyDetailsProps) {
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{ kind: "loading" } | { kind: "loaded"; text: string } | { kind: "failed" }>({ kind: "loading" });
+
+  useEffect(() => {
+    const request = new AbortController();
+    setResult({ kind: "loading" });
+    void readCopyText(sourceEventId, copyLength, request.signal, attempt).then(
+      (text) => { if (!request.signal.aborted) setResult({ kind: "loaded", text }); },
+      () => { if (!request.signal.aborted) setResult({ kind: "failed" }); },
+    );
+    return () => request.abort();
+  }, [sourceEventId, copyLength, readCopyText, attempt]);
+
+  if (result.kind === "loading") return <div role="status">Загрузка скопированного кода…</div>;
+  if (result.kind === "failed") return (
+    <div role="alert">
+      Не удалось загрузить скопированный код.
+      <Button type="link" size="small" htmlType="button" onClick={() => setAttempt((previous) => previous + 1)}>
+        Повторить загрузку кода
+      </Button>
+    </div>
+  );
+  return (
+    <pre tabIndex={0} data-testid="activity-copy-text" style={{
+      margin: "4px 0", padding: 8, maxHeight: "12rem", overflow: "auto", whiteSpace: "pre-wrap",
+      overflowWrap: "anywhere", background: "var(--app-surface)", color: "var(--app-text)", fontFamily: "var(--font-code)",
+    }}>{result.text}</pre>
+  );
+}
+
+function ActivityCopyDetails({ sourceEventId, copyLength, readCopyText }: CopyDetailsProps) {
+  // Replacing the reader means the viewing authority changed. Drop the expanded text immediately.
+  const [expandedReader, setExpandedReader] = useState<ReadCopyText | null>(null);
+  const expanded = expandedReader === readCopyText;
+
+  if (copyLength > MAX_COPY_TEXT_LENGTH) {
+    return <div>Текст не сохранён из-за ограничения в 1 000 000 символов.</div>;
+  }
+
+  return (
+    <div>
+      <Button type="link" size="small" htmlType="button" aria-expanded={expanded}
+        onClick={() => setExpandedReader(expanded ? null : () => readCopyText)}>
+        {expanded ? "Скрыть скопированный код" : "Показать скопированный код"}
+      </Button>
+      {expanded && <ActivityCopyText sourceEventId={sourceEventId} copyLength={copyLength} readCopyText={readCopyText} />}
+    </div>
+  );
+}
+
+function ActivityEventDetails({ group, readCopyText }: {
+  group: ActivityTimelineGroup;
+  readCopyText: ReadCopyText | null;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <details style={{ color: "var(--app-muted)", fontSize: 12, marginTop: 4 }} onToggle={event => setOpen(event.currentTarget.open)}>
@@ -28,6 +91,9 @@ function ActivityEventDetails({ group }: { group: ActivityTimelineGroup }) {
           {group.events.map((event, index) => (
             <li key={event.sourceEventId ?? index} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
               {formatTime(event.timestampEpochMs)} · {formatActivityEventDetail(event)}
+              {event.eventKind === "copy" && event.sourceEventId && event.copyLength != null && readCopyText && (
+                <ActivityCopyDetails sourceEventId={event.sourceEventId} copyLength={event.copyLength} readCopyText={readCopyText} />
+              )}
             </li>
           ))}
         </ol>
@@ -98,7 +164,7 @@ export function ActivityTimeline({ history, canManageRoom }: ActivityTimelinePro
                 <Typography.Text data-testid="activity-timeline-summary" style={{ color: "var(--app-text)", fontSize: 12, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
                   {formatActivityTimelineSummary(group)}
                 </Typography.Text>
-                <ActivityEventDetails group={group} />
+                <ActivityEventDetails group={group} readCopyText={history.readCopyText} />
                 {group.sourceEventIds.map((sourceEventId) => (
                   <span key={sourceEventId} data-testid="activity-timeline-source-id" style={{ display: "none" }}>
                     {sourceEventId}

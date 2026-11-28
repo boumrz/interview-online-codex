@@ -1,5 +1,7 @@
 package com.interviewonline.dto
 
+import com.fasterxml.jackson.annotation.JsonInclude
+
 data class KeystrokeEventDto(
     val id: String,
     val sessionId: String,
@@ -16,4 +18,6 @@ data class KeystrokeEventDto(
     val timestampEpochMs: Long,
     val sourceEventId: String?,
     val acceptedSequence: Long?,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val copyLength: Int? = null,
 )

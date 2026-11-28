@@ -79,4 +79,7 @@ class RoomKeystrokeEvent(
 
     @Column(name = "accepted_sequence")
     var acceptedSequence: Long? = null,
+
+    @Column(name = "copy_length")
+    var copyLength: Int? = null,
 )

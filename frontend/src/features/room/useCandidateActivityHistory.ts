@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { API_BASE_URL } from "../../config/runtime";
 import type { CandidateKeyInfo } from "./candidateKeys";
+import { activityRequestTimeout } from "./activityRetry";
 import { reconcileActivityEvents } from "./activityTimelineProjection";
 import {
-  advanceHistoryCursor, createHistoryCursor, historyPageQuery, parseActivityHistoryPage,
+  advanceHistoryCursor, createHistoryCursor, historyPageQuery, isActivityIdentityChange, parseActivityCopyText, parseActivityHistoryPage,
   type HistoryCursor, type HistoryReadKind,
 } from "./candidateActivityHistory";
 
@@ -26,6 +28,10 @@ type HistoryState = {
   terminal: number | null;
 };
 
+type ReadCopyText = (sourceEventId: string, expectedLength: number, signal: AbortSignal, attempt: number) => Promise<string>;
+
+const cancelledHistoryRead = () => new DOMException("History cancelled", "AbortError");
+
 const emptyHistory = (): HistoryState => ({
   events: [], cursor: createHistoryCursor(), loading: null, failedRead: null, error: null, terminal: null,
 });
@@ -37,28 +43,53 @@ class HistoryHttpError extends Error {
 export function useCandidateActivityHistory({
   inviteCode, authToken, ownerToken, eventToken, canManageRoom, keyHistory, active = true,
 }: HistoryOptions) {
+  const ownerStorageKey = `owner_token_${inviteCode}`;
+  const [identityRevision, setIdentityRevision] = useState(0);
   // A realtime token refresh changes transport authority, not the room's loaded history.
-  const context = useMemo(() => ({ state: emptyHistory(), authorityToken: eventToken }), [inviteCode, authToken, ownerToken, canManageRoom]);
+  const context = useMemo(() => ({ state: emptyHistory(), authorityToken: eventToken }), [
+    inviteCode, authToken, ownerToken, canManageRoom, identityRevision,
+  ]);
   const current = useRef({ context, eventToken, active });
   current.current = { context, eventToken, active };
   const [rendered, setRendered] = useState({ context, state: context.state });
   const controls = useRef<{
     context: typeof context;
+    cancel: () => void;
     run: (kind: HistoryReadKind) => void;
     download: (format: "json" | "csv") => void;
+    readCopyText: ReadCopyText;
   } | null>(null);
+
+  const readCopyText = useCallback<ReadCopyText>((sourceEventId, expectedLength, signal, attempt) => {
+    if (controls.current?.context !== context || current.current.eventToken !== eventToken) {
+      return Promise.reject(cancelledHistoryRead());
+    }
+    return controls.current.readCopyText(sourceEventId, expectedLength, signal, attempt);
+  }, [context, eventToken]);
 
   const hasCurrentIdentity = () =>
     canManageRoom && current.current.context === context &&
     localStorage.getItem("auth_token") === (authToken ?? null) &&
-    localStorage.getItem(`owner_token_${inviteCode}`) === (ownerToken ?? null);
+    localStorage.getItem(ownerStorageKey) === (ownerToken ?? null);
+
+  useLayoutEffect(() => {
+    if (!canManageRoom) return;
+    const onStorage = (event: StorageEvent) => {
+      if (!isActivityIdentityChange(event, localStorage, ownerStorageKey)) return;
+      // Invalidate at the event boundary even when storage has already changed back.
+      controls.current?.cancel();
+      flushSync(() => setIdentityRevision((revision) => revision + 1));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [canManageRoom, ownerStorageKey]);
 
   useEffect(() => () => {
     context.state = emptyHistory();
   }, [context]);
 
   useEffect(() => {
-    if (!canManageRoom) return;
+    if (!hasCurrentIdentity()) return;
     if (!active) {
       context.state = { ...context.state, loading: null };
       setRendered({ context, state: context.state });
@@ -69,6 +100,12 @@ export function useCandidateActivityHistory({
     let pending: HistoryReadKind | null = null;
     let pollTimer: ReturnType<typeof setTimeout> | undefined;
     const requests = new Set<AbortController>();
+    const cancel = () => {
+      alive = false;
+      clearTimeout(pollTimer);
+      requests.forEach((request) => request.abort());
+      if (controls.current?.context === context) controls.current = null;
+    };
     const isCurrent = () => alive && current.current.active && hasCurrentIdentity() && current.current.eventToken === eventToken;
     const publish = (patch: Partial<HistoryState>) => {
       if (!isCurrent()) return;
@@ -79,6 +116,7 @@ export function useCandidateActivityHistory({
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
     if (ownerToken) headers["X-Room-Owner-Token"] = ownerToken;
     if (eventToken) headers["X-Room-Event-Token"] = eventToken;
+    const historyUrl = `${API_BASE_URL}/rooms/${encodeURIComponent(inviteCode)}/activity-history`;
 
     const stop = (status: number) => {
       clearTimeout(pollTimer);
@@ -97,7 +135,7 @@ export function useCandidateActivityHistory({
       const timeout = setTimeout(() => controller.abort(), 10_000);
       try {
         const query = new URLSearchParams(historyPageQuery(context.state.cursor, kind));
-        const response = await fetch(`${API_BASE_URL}/rooms/${encodeURIComponent(inviteCode)}/activity-history?${query}`, {
+        const response = await fetch(`${historyUrl}?${query}`, {
           headers, signal: controller.signal, cache: "no-store",
         });
         if (!isCurrent() || controller.signal.aborted) throw new DOMException("History cancelled", "AbortError");
@@ -107,6 +145,33 @@ export function useCandidateActivityHistory({
         return parseActivityHistoryPage(body);
       } finally {
         clearTimeout(timeout);
+        requests.delete(controller);
+      }
+    };
+
+    const readCopyTextForContext: ReadCopyText = async (sourceEventId, expectedLength, signal, attempt) => {
+      if (!isCurrent() || context.state.terminal != null || signal.aborted) throw cancelledHistoryRead();
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      requests.add(controller);
+      // A JSON escape can take six bytes per UTF-16 code unit, plus the response envelope.
+      const timeout = setTimeout(abort, activityRequestTimeout(expectedLength * 6 + 12, attempt));
+      try {
+        const response = await fetch(`${historyUrl}/${encodeURIComponent(sourceEventId)}/copy`, {
+          headers, signal: controller.signal, cache: "no-store",
+        });
+        if (!isCurrent() || controller.signal.aborted) throw cancelledHistoryRead();
+        if (!response.ok) {
+          if ([401, 403, 410].includes(response.status)) stop(response.status);
+          throw new HistoryHttpError(response.status);
+        }
+        const body: unknown = await response.json();
+        if (!isCurrent() || controller.signal.aborted) throw cancelledHistoryRead();
+        return parseActivityCopyText(body, expectedLength);
+      } finally {
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", abort);
         requests.delete(controller);
       }
     };
@@ -133,7 +198,7 @@ export function useCandidateActivityHistory({
           publish({ cursor, events: reconcileActivityEvents([...context.state.events, ...page.events]) });
         } while (kind === "catchup" && context.state.cursor.catchupAfter != null && isCurrent());
       } catch (error) {
-        if (!isCurrent()) return;
+        if (!isCurrent() || context.state.terminal != null) return;
         if (error instanceof HistoryHttpError && [401, 403, 404, 410].includes(error.status)) {
           stop(error.status);
         } else {
@@ -192,15 +257,16 @@ export function useCandidateActivityHistory({
       publish(emptyHistory());
     }
     context.authorityToken = eventToken;
-    controls.current = { context, run: (kind) => { void run(kind); }, download: (format) => { void download(format); } };
+    controls.current = {
+      context,
+      cancel,
+      run: (kind) => { void run(kind); },
+      download: (format) => { void download(format); },
+      readCopyText: readCopyTextForContext,
+    };
     void run(context.state.cursor.confirmedThrough == null ? "latest" : "catchup");
 
-    return () => {
-      alive = false;
-      clearTimeout(pollTimer);
-      requests.forEach((request) => request.abort());
-      if (controls.current?.context === context) controls.current = null;
-    };
+    return cancel;
   }, [context, inviteCode, authToken, ownerToken, eventToken, canManageRoom, active]);
 
   const authorized = hasCurrentIdentity();
@@ -221,6 +287,7 @@ export function useCandidateActivityHistory({
     initialized: state.cursor.confirmedThrough != null,
     hasMore: state.cursor.olderBefore != null,
     canExport: active && showEvents,
+    readCopyText: active && showEvents ? readCopyText : null,
     loadOlder: () => { if (controls.current?.context === context) controls.current.run("older"); },
     retry: () => {
       if (controls.current?.context === context) {

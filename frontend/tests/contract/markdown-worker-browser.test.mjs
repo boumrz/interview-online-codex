@@ -373,7 +373,9 @@ test("real Worker preserves Markdown, shares pending previews and sanitizes befo
   try {
     const previews = page.getByTestId("room-markdown-preview");
     await previews.first().getByRole("heading", { name: "Условие", exact: true }).waitFor();
-    assert.equal(await previews.getByRole("heading", { name: "Условие", exact: true }).count(), 2);
+    const renderedHeadings = previews.locator("h1").filter({ hasText: /^Условие$/ });
+    await renderedHeadings.nth(1).waitFor();
+    assert.equal(await renderedHeadings.count(), 2);
     assert.equal(await previews.first().locator("table").count(), 1);
     assert.ok(await previews.first().locator("code .hljs-keyword").count());
     assert.equal(await previews.first().getByRole("link", { name: "Документация" }).getAttribute("target"), "_blank");

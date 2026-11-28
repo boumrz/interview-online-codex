@@ -265,7 +265,7 @@ for (const scope of ["public", "private"]) for (const theme of ["light", "dark"]
       await guestContext.addInitScript(invite => localStorage.setItem(`guest_display_name_${invite}`, "Кандидат непрерывного предпросмотра"), f.room.inviteCode);
       const guest = await guestContext.newPage();
       await guest.goto(`${web}/room/${f.room.inviteCode}`);
-      await guest.getByTestId("room-markdown-preview").getByRole("heading", { name: title, exact: true }).waitFor();
+      await guest.getByTestId("room-markdown-preview").locator("h1").filter({ hasText: title }).waitFor();
       const source = editor.getByTestId("room-markdown-editor").locator(".cm-content");
       // The observer page was opened last. Real typing belongs to the visible,
       // focused interviewer page, not a background browser tab.

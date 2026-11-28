@@ -98,7 +98,15 @@
   font-size: 10px;
   pointer-events: none;
 }
-.widthPopup { width: 228px; max-width: calc(100vw - 56px); color: var(--app-text); font-size: 13px; white-space: normal; }
+.widthPopup {
+  width: 228px;
+  max-width: calc(100vw - 56px);
+  max-height: calc(50dvh - 28px);
+  overflow-y: auto;
+  color: var(--app-text);
+  font-size: 13px;
+  white-space: normal;
+}
 .widthNumberRow { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .widthNumberRow input {
   box-sizing: border-box;

@@ -38,9 +38,11 @@ function Fixture() {
       : <RoomCodeEditor height="400px" language="plaintext" value={value} syncKey="selection-fixture"
           resyncSignal={0} readOnly={false} sessionId="selection-session" participantId="selection-participant"
           participantLabel="Selection fixture" sendAwarenessUpdate={noop} onAwarenessBridgeReady={noop}
-          onYjsUpdate={noop} onYjsBridgeReady={noop} onEditorValueChange={setValue} onKeyPress={noop} />}
+          onYjsUpdate={noop} onYjsBridgeReady={noop} onEditorValueChange={setValue} onKeyPress={noop}
+          onCopy={payload => window.copiedCodeEvents.push(payload)} />}
   </main>;
 }
+window.copiedCodeEvents = [];
 createRoot(document.getElementById("root")).render(<ThemeProvider><Fixture /></ThemeProvider>);
 `);
   const compiler = rspack({ ...config, context: frontend, mode: "development", devtool: false,
@@ -95,6 +97,78 @@ async function assertCopied(page, expected) {
   await page.keyboard.press("ControlOrMeta+C");
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected, "copy contains the selected text");
 }
+
+test("code telemetry preserves the keyboard selection and a browser copy command without a shortcut", async () => {
+  const { context, page, host, errors } = await open("code", "light", true);
+  try {
+    const fullText = text + "\n";
+    await host.locator(".cm-content").click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await assertCopied(page, fullText);
+    assert.deepEqual(await page.evaluate(() => window.copiedCodeEvents), [
+      { copyLength: fullText.length, copyText: fullText },
+    ]);
+
+    const currentLine = text.split("\n")[1];
+    await host.evaluate(element => {
+      const view = element.__roomEditorView;
+      view.dispatch({ selection: { anchor: view.state.doc.line(2).from } });
+      view.focus();
+    });
+    assert.equal(await page.evaluate(() => document.execCommand("copy")), true);
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), currentLine);
+    assert.deepEqual(await page.evaluate(() => window.copiedCodeEvents), [
+      { copyLength: fullText.length, copyText: fullText },
+      { copyLength: currentLine.length, copyText: currentLine },
+    ]);
+
+    await host.locator(".cm-content").evaluate(element => {
+      element.dispatchEvent(new ClipboardEvent("copy", {
+        bubbles: true, cancelable: true, clipboardData: new DataTransfer(),
+      }));
+    });
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.evaluate(() => {
+      document.addEventListener("copy", event => event.preventDefault(), { capture: true, once: true });
+    });
+    await page.keyboard.press("ControlOrMeta+C");
+    await page.keyboard.press("ControlOrMeta+X");
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), fullText, "cut still works");
+    assert.equal(await page.evaluate(() => window.copiedCodeEvents.length), 2,
+      "synthetic copy, canceled copy, and cut do not create copy events");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("code copy sends the full text at the limit and only the length above it", async () => {
+  const { context, page, host, errors } = await open("code", "light");
+  try {
+    const oversizedCode = ("\uD83D\uDE00" + "code ".repeat(15) + "\n").repeat(12_821).slice(0, 1_000_001);
+    const codeAtLimit = oversizedCode.slice(0, -1);
+    await page.bringToFront();
+    for (const code of [oversizedCode, codeAtLimit]) {
+      await host.evaluate(async (element, value) => {
+        const view = element.__roomEditorView;
+        view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      }, code);
+      await host.locator(".cm-line").first().click();
+      await page.keyboard.press("ControlOrMeta+A");
+      await page.keyboard.press("ControlOrMeta+C");
+      const identical = await page.evaluate(async expected => await navigator.clipboard.readText() === expected, code);
+      assert.equal(identical, true, `the clipboard contains all ${code.length} code units`);
+    }
+    assert.deepEqual(await page.evaluate(expected => window.copiedCodeEvents.map(event => ({
+      copyLength: event.copyLength,
+      hasText: typeof event.copyText === "string",
+      correctText: event.copyText === expected,
+    })), codeAtLimit), [
+      { copyLength: 1_000_001, hasText: false, correctText: false },
+      { copyLength: 1_000_000, hasText: true, correctText: true },
+    ]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 async function assertCaretLine(page, host) {
   await page.keyboard.press("ArrowRight");

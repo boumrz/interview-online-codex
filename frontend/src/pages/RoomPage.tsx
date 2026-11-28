@@ -73,6 +73,7 @@ import {
 } from "../features/room/useRoomSocket";
 import {
   type CandidateKeyInfo,
+  type CodeCopyPayload,
   type KeyPressPayload,
 } from "../features/room/candidateKeys";
 import { useCandidateKeyTracker } from "../features/room/useCandidateKeyTracker";
@@ -3098,6 +3099,19 @@ export function RoomPage() {
     [merged?.role, roomReadOnly, sendKeyPress],
   );
 
+  const handleCandidateCopy = useCallback((payload: CodeCopyPayload) => {
+    handleCandidateKeyPress({
+      key: "",
+      keyCode: "",
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      eventKind: "copy",
+      ...payload,
+    });
+  }, [handleCandidateKeyPress]);
+
   useCandidateKeyTracker({
     interactiveDiagramFrame,
     active: merged?.role === "candidate" && !roomReadOnly,
@@ -3678,6 +3692,7 @@ export function RoomPage() {
                 pastePreview: payload.pastePreview,
               });
             }}
+            onCopy={handleCandidateCopy}
             error={error}
           />
         )}
@@ -3925,6 +3940,7 @@ function OwnerLayout({
   >("tasks");
   const [roomToolsTab, setRoomToolsTab] = useState<"notes" | "logs">("notes");
   const [scorePickerOpen, setScorePickerOpen] = useState(false);
+  const [conditionPreview, setConditionPreview] = useState<HTMLDivElement | null>(null);
   const [activeMobileTab, setActiveMobileTab] =
     useState<MobileRoomTab>("editor");
   const roomReadOnly = isRoomReadOnly(merged);
@@ -4625,6 +4641,7 @@ function OwnerLayout({
       <RoomContextPanels
         layoutKey={inviteCode}
         showCondition={!briefingFocusMode}
+        conditionPreview={conditionPreview}
         headerAction={
           <div className={styles.editorModeControl}>
             <Select
@@ -4936,6 +4953,7 @@ function OwnerLayout({
           <BriefingBoard
             key={`context-briefing-${localSelectedStep}`}
             previewDocumentKey={conditionMarkdownPreviewKey}
+            conditionPreviewRef={setConditionPreview}
             mode="interviewer"
             readOnly={roomReadOnly || (isLocalWorkspacePreview && !localWorkspacePreview) || Boolean(tasks.find((task) => task.stepIndex === localSelectedStep)?.mandatory)}
             value={stripFocusMarker(
@@ -6515,6 +6533,7 @@ function CandidateLayout({
   onEditorValueChange,
   onKeyPress,
   onPaste,
+  onCopy,
   error,
   briefingFocusMode,
 }: {
@@ -6550,6 +6569,7 @@ function CandidateLayout({
   onEditorValueChange: (value: string) => void;
   onKeyPress: (payload: KeyPressPayload) => void;
   onPaste?: (payload: import("../features/room/pasteDetection").PastePayload) => void;
+  onCopy: (payload: CodeCopyPayload) => void;
   error: string;
 }) {
   return (
@@ -6608,6 +6628,7 @@ function CandidateLayout({
           onEditorValueChange={onEditorValueChange}
           onKeyPress={() => {}}
           onPaste={onPaste}
+          onCopy={onCopy}
           panelClassName={styles.candidatePanel}
         />
       </div>
@@ -6635,6 +6656,7 @@ function SharedRoomEditorPanel({
   onEditorValueChange,
   onKeyPress,
   onPaste,
+  onCopy,
   panelClassName,
 }: {
   merged: RealtimeState;
@@ -6652,6 +6674,7 @@ function SharedRoomEditorPanel({
   onEditorValueChange: (value: string) => void;
   onKeyPress: (payload: KeyPressPayload) => void;
   onPaste?: (payload: import("../features/room/pasteDetection").PastePayload) => void;
+  onCopy?: (payload: CodeCopyPayload) => void;
   panelClassName: string;
 }) {
   // A completed viewer must discard unaccepted local CRDT history. Managers
@@ -6690,6 +6713,7 @@ function SharedRoomEditorPanel({
             onEditorValueChange={onEditorValueChange}
             onKeyPress={onKeyPress}
             onPaste={onPaste}
+            onCopy={onCopy}
           />
         ) : (
           <Box

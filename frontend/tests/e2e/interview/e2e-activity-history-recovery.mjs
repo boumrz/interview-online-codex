@@ -53,6 +53,18 @@ async function open(browser, auth, room, configureContext) {
 async function openLogs(page) {
   await page.getByRole('tab', { name: 'Активность', exact: true }).click();
 }
+function waitForActivityFailure(page, statuses) {
+  return page.waitForResponse(response => {
+    const request = response.request();
+    return statuses.includes(response.status()) && request.method() === 'POST' && response.url().endsWith('/events')
+      && request.postDataJSON()?.type === 'key_press' && request.postDataJSON()?.key === 'a';
+  });
+}
+async function assertActivityDelayIsSilent(page) {
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByText(/Запись активности задерживается/).count(), 0,
+    'a delayed activity record does not show an error to the candidate');
+}
 async function seed(page, candidate, room, count) {
   const credentials = await page.evaluate(id => ({ sessionId: window.__activityState.participants.find(p => p.userId === id).sessionId, eventToken: window.__activityState.eventToken }), candidate.user.id);
   const ids = [];
@@ -104,6 +116,7 @@ test('a stale snapshot in the same batch keeps both candidates’ live actions a
     const firstGroup = page.getByTestId('activity-timeline-entry').filter({ hasText: actions[0].sourceEventId });
     await firstGroup.locator('summary').click();
     const rows = firstGroup.getByRole('listitem');
+    await rows.nth(2).waitFor();
     assert.equal(await rows.count(), 3);
     assert.match(await rows.nth(0).innerText(), /ShiftLeft/);
     assert.match(await rows.nth(1).innerText(), /Space/);
@@ -200,8 +213,8 @@ test('candidate profile hydration keeps the unacknowledged UUIDs when the displa
       });
     });
     await target.page.locator('[data-testid="room-code-editor-host"] .cm-content').click();
-    await target.page.keyboard.type('ab');
-    await target.page.getByText(/Запись активности задерживается/).waitFor();
+    await Promise.all([waitForActivityFailure(target.page, [503]), target.page.keyboard.type('ab')]);
+    await assertActivityDelayIsSilent(target.page);
     const oldConnections = await target.page.evaluate(() => window.__activityConnections);
     const waitForDelivery = key => target.page.waitForResponse(response => {
       const request = response.request();
@@ -217,7 +230,7 @@ test('candidate profile hydration keeps the unacknowledged UUIDs when the displa
     ]);
     releaseProfile();
     const [, acceptedA, acceptedB] = await delivery;
-    await target.page.getByText(/Запись активности задерживается/).waitFor({ state: 'hidden' });
+    await assertActivityDelayIsSilent(target.page);
     const originalA = attempted.find(event => event.key === 'a')?.id;
     const acceptedBId = acceptedB.request().postDataJSON().sourceEventId;
     assert.ok(originalA, 'the old SSE connection attempted the queue head');
@@ -264,12 +277,10 @@ for (const failure of ['three-server-errors', 'hung-request', 'rate-limit', 'htt
       const target = await open(browser, candidate, room);
       const manager = await open(browser, owner, room); await openLogs(manager.page);
       const attempts = []; const delivered = [];
-      let arrived;
-      const first = new Promise(resolve => { arrived = resolve; });
       if (failure === 'hung-request') {
         // A held Playwright route can stay unresolved after fetch aborts.
         // This seam honours the production fetch signal; retries use real HTTP.
-        await target.page.exposeFunction('__recordHungActivityAttempt', attempt => { attempts.push(attempt); arrived(); });
+        await target.page.exposeFunction('__recordHungActivityAttempt', attempt => { attempts.push(attempt); });
         await target.page.exposeFunction('__recordHungActivityDelivery', id => { delivered.push(id); });
         await target.page.evaluate(inviteCode => {
           const nativeFetch = window.fetch.bind(window);
@@ -300,7 +311,7 @@ for (const failure of ['three-server-errors', 'hung-request', 'rate-limit', 'htt
       } else await target.page.route(`**/api/realtime/rooms/${room.inviteCode}/events`, async route => {
         const body = route.request().postDataJSON();
         if (body.type !== 'key_press' || !['a', 'b'].includes(body.key)) return route.continue();
-        attempts.push({ id: body.sourceEventId, key: body.key, at: Date.now() }); arrived();
+        attempts.push({ id: body.sourceEventId, key: body.key, at: Date.now() });
         if (body.key === 'a') {
           const count = attempts.filter(a => a.key === 'a').length;
           if (failure === 'three-server-errors' && count <= 3) return route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"raw-server-secret"}' });
@@ -310,14 +321,20 @@ for (const failure of ['three-server-errors', 'hung-request', 'rate-limit', 'htt
         delivered.push(body.sourceEventId); await route.continue();
       });
       await target.page.locator('[data-testid="room-code-editor-host"] .cm-content').click();
-      await target.page.keyboard.type('ab'); await first;
-      await target.page.getByText(/Запись активности задерживается/).waitFor();
+      const observedFailure = failure === 'hung-request'
+        ? target.page.waitForFunction(() => window.__hungActivityAbortCount === 1)
+        : waitForActivityFailure(target.page, [503, 429, 408]);
+      await Promise.all([observedFailure, target.page.keyboard.type('ab')]);
+      await assertActivityDelayIsSilent(target.page);
       if (failure === 'three-server-errors') {
         const unloadWasCancelled = await target.page.evaluate(() =>
           !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
         assert.equal(unloadWasCancelled, true, 'Unconfirmed activity must guard an accidental reload');
         const connections = await target.page.evaluate(() => window.__activityConnections);
-        await target.page.evaluate(() => window.__activitySource.onerror(new Event('error')));
+        await Promise.all([
+          target.page.getByText(/Соединение с realtime временно потеряно/).waitFor({ timeout: 5000 }),
+          target.page.evaluate(() => window.__activitySource.onerror(new Event('error'))),
+        ]);
         await target.page.waitForFunction(previous => window.__activityConnections > previous && window.__activitySource.readyState === 1, connections);
         await manager.page.waitForFunction(() => document.querySelector('[data-testid="room-code-editor-host"] .cm-content')?.textContent.includes('ab'));
       }
@@ -345,7 +362,7 @@ for (const failure of ['three-server-errors', 'hung-request', 'rate-limit', 'htt
         assert.ok(a[3].at - a[2].at >= 3900);
       }
       await waitIds(manager.page, delivered);
-      await target.page.getByText(/Запись активности задерживается/).waitFor({ state: 'hidden' });
+      await assertActivityDelayIsSilent(target.page);
       if (failure === 'three-server-errors') {
         const unloadAllowed = await target.page.evaluate(() =>
           window.dispatchEvent(new Event('beforeunload', { cancelable: true })));

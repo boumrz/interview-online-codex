@@ -2,7 +2,7 @@ import { canvasPresenceConnection, receiveCanvasPresence } from "./canvasPresenc
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { applyUpdate, Doc, encodeStateAsUpdate, mergeUpdates } from "yjs";
 import { API_BASE_URL } from "../../config/runtime";
-import { activityPostOutcome, activityRetryDelay, ACTIVITY_REQUEST_TIMEOUT_MS } from "./activityRetry";
+import { activityPostOutcome, activityRequestTimeout, activityRetryDelay } from "./activityRetry";
 import { base64ToBytes, bytesToBase64 } from "./yjsCodec";
 import type { RoomEditorMode, RoomTask } from "../../types";
 import { trackEvent } from "../../services/analytics";
@@ -82,6 +82,7 @@ type CandidateKeyPayload = {
   eventKind?: string;
   pasteLength?: number;
   pastePreview?: string;
+  copyLength?: number;
 };
 
 type NoteMessagePayload = {
@@ -360,6 +361,8 @@ type ClientMessage =
       eventKind?: string;
       pasteLength?: number;
       pastePreview?: string;
+      copyLength?: number;
+      copyText?: string;
     }
   | { type: "request_state_sync" };
 
@@ -394,8 +397,6 @@ type QueuedActivityMessage = {
 const MAX_YJS_BATCH_INPUT_CHARS = 64 * 1024;
 const STREAM_STATUS_PROBE_TIMEOUT_MS = 1_500;
 const MUTATION_REQUEST_TIMEOUT_MS = 10_000;
-const ACTIVITY_RECORDING_DELAYED_ERROR =
-  "Запись активности задерживается. Повторяем отправку автоматически.";
 
 function sessionIdKey(inviteCode: string) {
   return `room_ws_session_id_${inviteCode}`;
@@ -551,8 +552,6 @@ export function useRoomSocket({
   const tryDrainActivityRef = useRef<(() => void) | null>(null);
   const queueActivityRef = useRef<((payload: ActivityClientMessage) => void) | null>(null);
   const candidateRoleRef = useRef<boolean | null>(null);
-  // Delivery delay is feedback only; it never disables capture or room collaboration.
-  const activityDeliveryDelayedRef = useRef(false);
   const terminalAccessFailureRef = useRef(false);
   /** A missing room is distinct from an authorization failure and is terminal for this page-room session. */
   const terminalRoomUnavailableRef = useRef(false);
@@ -674,7 +673,6 @@ export function useRoomSocket({
       tryDrainActivityRef.current = null;
       queueActivityRef.current = null;
       candidateRoleRef.current = null;
-      activityDeliveryDelayedRef.current = false;
       boundActivityScope.current = null;
       sendRef.current = () => null;
       return;
@@ -690,7 +688,6 @@ export function useRoomSocket({
     if (boundActivityScope.current !== activityScope) {
       pendingActivityRef.current = [];
       candidateRoleRef.current = null;
-      activityDeliveryDelayedRef.current = false;
       boundActivityScope.current = activityScope;
     }
 
@@ -792,10 +789,6 @@ export function useRoomSocket({
       abortActivityInFlightRequest();
       dropPendingActivity();
       clearActivityRetryTimer();
-      if (activityDeliveryDelayedRef.current) {
-        activityDeliveryDelayedRef.current = false;
-        onError("");
-      }
     };
 
     const isTerminal = () =>
@@ -842,14 +835,6 @@ export function useRoomSocket({
       presencePublisher.reset();
       abortInFlightRequest();
       abortActivityInFlightRequest();
-    };
-
-    const presentActivityRecordingDelayed = () => {
-      activityDeliveryDelayedRef.current = true;
-      // Re-apply the same message after an unrelated reconnect in case another
-      // transport callback replaced the shared room error presenter. React still
-      // renders one notice because the value is identical.
-      onError(ACTIVITY_RECORDING_DELAYED_ERROR);
     };
 
     const terminateForAccessFailure = () => {
@@ -1469,6 +1454,7 @@ export function useRoomSocket({
      * main mutation queue, this lane is never deduplicated or capped: every
      * captured source action remains an individual request with its UUID until
      * the relay acknowledges it. A reconnect retries the same head UUID.
+     * Delivery failures are background diagnostics, separate from room messages.
      */
     const tryDrainActivityQueue = () => {
       if (activityIsBlocked()) {
@@ -1499,25 +1485,27 @@ export function useRoomSocket({
             const lease = streamLease;
             if (!head || !token || head.retryPending) break;
 
+            const body = JSON.stringify({
+              sessionId,
+              eventToken: token,
+              clientEventSequence: null,
+              ...head.payload,
+            });
+            const bodyBytes = head.payload.copyText == null ? undefined : new Blob([body]).size;
             const controller = new AbortController();
             activityInFlightControllerRef.current = controller;
             let timedOut = false;
             const deadline = window.setTimeout(() => {
               timedOut = true;
               controller.abort();
-            }, ACTIVITY_REQUEST_TIMEOUT_MS);
+            }, activityRequestTimeout(bodyBytes, head.failedAttempts));
             let response: Response;
             try {
               response = await roomRealtimeFetch(`${API_BASE_URL}/realtime/rooms/${inviteCode}/events`, {
                 method: "POST",
                 signal: controller.signal,
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  sessionId,
-                  eventToken: token,
-                  clientEventSequence: null,
-                  ...head.payload,
-                }),
+                body,
               });
             } catch {
               if (activityInFlightControllerRef.current === controller) activityInFlightControllerRef.current = null;
@@ -1533,7 +1521,6 @@ export function useRoomSocket({
               );
               head.failedAttempts += 1;
               scheduleActivityRetry(head, activityRetryDelay(head.failedAttempts));
-              presentActivityRecordingDelayed();
               break;
             } finally {
               window.clearTimeout(deadline);
@@ -1551,10 +1538,6 @@ export function useRoomSocket({
                 head.retryPending = false;
                 head.retryDueAt = null;
                 pendingActivityRef.current.shift();
-                if (pendingActivityRef.current.length === 0 && activityDeliveryDelayedRef.current) {
-                  activityDeliveryDelayedRef.current = false;
-                  onError("");
-                }
               }
               continue;
             }
@@ -1618,7 +1601,6 @@ export function useRoomSocket({
                 { minIntervalMs: 2_000 },
               );
               scheduleActivityRetry(head, activityRetryDelay(head.failedAttempts));
-              presentActivityRecordingDelayed();
               break;
             }
 
@@ -1635,7 +1617,6 @@ export function useRoomSocket({
               { status_code: response.status },
               { minIntervalMs: 2_000, dedupeKey: `activity_post_rejected_${response.status}` },
             );
-            onError("Не удалось отправить действие в комнату");
           }
         } finally {
           if (activityDrainInProgressRef.current !== drainToken) return;
@@ -1759,9 +1740,7 @@ export function useRoomSocket({
           terminateForRoomUnavailable();
           return;
         }
-        if (!activityDeliveryDelayedRef.current) {
-          onError("Соединение с realtime временно потеряно. Пытаемся восстановить связь...");
-        }
+        onError("Соединение с realtime временно потеряно. Пытаемся восстановить связь...");
         scheduleReconnect();
       })();
     };
@@ -1790,11 +1769,7 @@ export function useRoomSocket({
         setConnected(true);
         roomSyncTransportLog("sse_open", { inviteCode });
         emitMetric("prod_realtime_connected", {}, { minIntervalMs: 1000 });
-        if (activityDeliveryDelayedRef.current) {
-          presentActivityRecordingDelayed();
-        } else {
-          onError("");
-        }
+        onError("");
         requestStateSync({ expectHydration: true });
       };
 
@@ -1821,9 +1796,7 @@ export function useRoomSocket({
             { ready_state: readyState },
             { minIntervalMs: 2000 }
           );
-          if (!activityDeliveryDelayedRef.current) {
-            onError("Соединение с realtime временно потеряно. Пытаемся восстановить связь...");
-          }
+          onError("Соединение с realtime временно потеряно. Пытаемся восстановить связь...");
         }
         probeStreamStatus(failedLease);
       };
@@ -1889,9 +1862,6 @@ export function useRoomSocket({
             publishCurrentPresence();
           }
           setAccessDenied(false);
-          if (activityDeliveryDelayedRef.current) {
-            presentActivityRecordingDelayed();
-          }
           const shouldHydrateFromState = expectRecoveryStateSync;
           expectRecoveryStateSync = false;
           emitMetric(
@@ -2597,7 +2567,7 @@ export function useRoomSocket({
       return;
     }
     const eventKind = payload.eventKind ?? "keydown";
-    // Every observed key, paste, focus, or visibility source action enters the
+    // Every observed key, clipboard, focus, or visibility source action enters the
     // lossless activity FIFO without a source-event throttle or coalescing.
     // Activity has a separate one-in-flight FIFO, so it cannot delay Yjs while
     // still retaining every captured source action until acknowledgement.
@@ -2613,6 +2583,8 @@ export function useRoomSocket({
       eventKind,
       ...(payload.pasteLength != null ? { pasteLength: payload.pasteLength } : {}),
       ...(payload.pastePreview != null ? { pastePreview: payload.pastePreview } : {}),
+      ...(payload.copyLength != null ? { copyLength: payload.copyLength } : {}),
+      ...(payload.copyText != null ? { copyText: payload.copyText } : {}),
     });
   }, []);
 

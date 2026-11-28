@@ -167,7 +167,7 @@ const answer: number = 42;
   }
   await candidatePreview.waitFor({ state: "visible", timeout: 8000 });
 
-  await candidatePage.getByRole("heading", { name: "Header", exact: true }).waitFor({ timeout: 12000 });
+  await candidatePreview.locator("h1").filter({ hasText: /^Header$/ }).waitFor({ timeout: 12000 });
   await candidatePage.getByText("bold", { exact: false }).waitFor({ timeout: 12000 });
   await candidatePreview.locator("blockquote").getByText("Read carefully", { exact: false }).waitFor({ timeout: 12000 });
   await candidatePreview.locator("ol li").getByText("Second numbered item", { exact: true }).waitFor({ timeout: 12000 });

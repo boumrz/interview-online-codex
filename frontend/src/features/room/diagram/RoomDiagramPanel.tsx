@@ -527,7 +527,8 @@ function MountedRoomDiagramPanel(props: RoomDiagramPanelProps & TaskCanvasLifecy
   const applyAssignedColor = useRef<(() => void) | undefined>(undefined);
   const controller = useRef<Controller | null>(null);
   const [state, setState] = useState<PanelState>(initialState);
-  const presence = useCanvasPresence(props, props.active && state.loaded && !state.accessDenied, "diagram");
+  const interactive = props.active && !props.readOnly && state.loaded && state.editable && !state.accessDenied;
+  const presence = useCanvasPresence(props, props.active && state.loaded && !state.accessDenied, "diagram", interactive ? visible : undefined);
   const [retry, setRetry] = useState(0);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const { mode } = useThemeMode();
@@ -583,7 +584,6 @@ function MountedRoomDiagramPanel(props: RoomDiagramPanelProps & TaskCanvasLifecy
     return controller.current.retire(release);
   }, [props.retiring, props.taskId, props.release, retry, state.accessDenied, drawingColor]);
 
-  const interactive = props.active && !props.readOnly && state.loaded && state.editable && !state.accessDenied;
   useLayoutEffect(() => {
     if (!interactive || !visible.current) return;
     props.onInteractiveFrame?.(visible.current);

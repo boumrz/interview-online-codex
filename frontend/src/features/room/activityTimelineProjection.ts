@@ -19,6 +19,7 @@ export type ActivityTimelineEvent = {
   eventKind?: string;
   pasteLength?: number;
   pastePreview?: string;
+  copyLength?: number;
 };
 
 export type ActivityTimelineGroup = {
@@ -239,6 +240,7 @@ function actionToken(event: ActivityTimelineEvent): string | null {
     const length = Math.max(0, Math.floor(finiteNumber(event.pasteLength)));
     return `Вставка: ${length} симв.`;
   }
+  if (eventKind === "copy") return formatCodeCopy(event.copyLength);
 
   const label = activityLabel(eventKind);
   if (label) return label;
@@ -253,15 +255,22 @@ function actionToken(event: ActivityTimelineEvent): string | null {
   return keyLabel;
 }
 
+function formatCodeCopy(copyLength: number | undefined): string {
+  return copyLength != null && Number.isSafeInteger(copyLength) && copyLength > 0
+    ? `Копирование кода: ${copyLength} симв.`
+    : "Копирование кода";
+}
+
 export function formatActivityEventDetail(event: ActivityTimelineEvent): string {
   const kind = event.eventKind ?? "keydown";
   if (kind === "paste") return `Вставка: ${event.pasteLength ?? 0} симв.`;
+  if (kind === "copy") return formatCodeCopy(event.copyLength);
   if (kind !== "keydown") return activityLabel(kind) ?? kind;
   return `${formatEventKey(event)} · key=${JSON.stringify(event.key)} · code=${JSON.stringify(event.keyCode)}`;
 }
 
 /**
- * Produces plain text for a group without exposing paste previews. Text buffers
+ * Produces plain text for a group without exposing clipboard contents. Text buffers
  * flush before every non-text token, preserving the exact source action order.
  */
 export function formatActivityTimelineSummary(group: ActivityTimelineGroup): string {

@@ -177,4 +177,6 @@ data class CandidateKeyPayload(
     val sourceEventId: String? = null,
     /** Server-assigned, room-local sequence used after timestamp for canonical order. */
     val acceptedSequence: Long? = null,
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    val copyLength: Int? = null,
 )

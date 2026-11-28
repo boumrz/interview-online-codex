@@ -16,6 +16,7 @@ type RawActivityEvent = {
   eventKind?: string;
   pasteLength?: number;
   pastePreview?: string;
+  copyLength?: number;
 };
 
 type ActivityTimelineGroup = {
@@ -192,6 +193,17 @@ test("individual activity rows show repeated keys, exact whitespace and modifier
   }));
   assert.match(pasted, /Вставка: 8 симв/);
   assert.ok(!pasted.includes("private!"));
+});
+
+test("code copies have concise summaries and preserve each event for individual expansion", async () => {
+  const { projectActivityTimeline, formatActivityTimelineSummary } = await loadProjection();
+  const { formatActivityEventDetail } = await import("../../src/features/room/activityTimelineProjection.ts");
+  const copies = [event("copy-1", 1, 1000, { eventKind: "copy", copyLength: 42 }),
+    event("copy-2", 2, 1010, { eventKind: "copy", copyLength: 42 })];
+  const [group] = projectActivityTimeline(copies);
+  assert.equal(formatActivityTimelineSummary(group), "Копирование кода: 42 симв. × 2");
+  assert.deepEqual(group.sourceEventIds, ["copy-1", "copy-2"]);
+  assert.deepEqual(group.events.map(formatActivityEventDetail), ["Копирование кода: 42 симв.", "Копирование кода: 42 симв."]);
 });
 
 test("formats text, shortcuts, paste length, focus labels, and unknown input without a paste preview", async () => {

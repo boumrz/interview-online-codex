@@ -38,25 +38,27 @@ export function DiagramCursors({ graph, frame, preview, previewOrigin, readonly,
       animation = requestAnimationFrame(refresh);
     };
     const move = (event: PointerEvent) => {
-      if (event.pointerType === 'touch' && event.buttons === 0) return;
+      if (document.hidden || !document.hasFocus() || (event.pointerType === 'touch' && event.buttons === 0)) return;
       const rect = surface.getBoundingClientRect();
       onCursor({ x: (event.clientX - rect.left - current.x) / current.scale,
         y: (event.clientY - rect.top - current.y) / current.scale });
     };
     const hide = () => onCursor(null);
+    const leave = () => { if (!document.hidden && document.hasFocus()) hide(); };
     const up = (event: PointerEvent) => { if (event.pointerType === 'touch') hide(); };
-    surface.addEventListener('pointermove', move);
-    surface.addEventListener('pointerdown', move);
-    surface.addEventListener('pointerup', up);
-    surface.addEventListener('pointercancel', hide);
-    surface.addEventListener('pointerleave', hide);
-    surface.ownerDocument.defaultView?.addEventListener('blur', hide);
+    surface.addEventListener('pointerenter', move);
+    surface.addEventListener('pointermove', move, true);
+    surface.addEventListener('pointerdown', move, true);
+    surface.addEventListener('pointerup', up, true);
+    surface.addEventListener('pointercancel', hide, true);
+    surface.addEventListener('pointerleave', leave);
     refresh();
     return () => {
       cancelAnimationFrame(animation);
-      surface.removeEventListener('pointermove', move); surface.removeEventListener('pointerdown', move);
-      surface.removeEventListener('pointerup', up); surface.removeEventListener('pointercancel', hide);
-      surface.removeEventListener('pointerleave', hide); surface.ownerDocument.defaultView?.removeEventListener('blur', hide);
+      surface.removeEventListener('pointerenter', move);
+      surface.removeEventListener('pointermove', move, true); surface.removeEventListener('pointerdown', move, true);
+      surface.removeEventListener('pointerup', up, true); surface.removeEventListener('pointercancel', hide, true);
+      surface.removeEventListener('pointerleave', leave);
       hide();
     };
   }, [active, graph, frame, preview, previewOrigin, readonly, onCursor]);

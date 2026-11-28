@@ -733,6 +733,9 @@ class CollaborationService(
         request: RealtimeEventRequest,
         reconnectCapability: String? = null,
     ): NoteMessageAckPayload? {
+        if ((request.copyText != null || request.copyLength != null) &&
+            (request.type != "key_press" || request.eventKind != "copy")
+        ) throw invalidCandidateActivity()
         if (request.clientMessageId != null && request.type != "note_message") {
             throw ApiException(
                 HttpStatus.BAD_REQUEST,
@@ -2669,11 +2672,12 @@ class CollaborationService(
         val key = request.key.orEmpty()
         val code = request.keyCode.orEmpty()
         val kind = request.eventKind ?: "keydown"
-        if (kind !in setOf("keydown", "window_blur", "window_focus", "tab_hidden", "tab_visible", "paste") ||
+        if (kind !in setOf("keydown", "window_blur", "window_focus", "tab_hidden", "tab_visible", "paste", "copy") ||
             (kind == "keydown" && key.isEmpty() && code.isEmpty()) ||
             key.length > 64 || code.length > 64 || (request.pasteLength ?: 0) < 0 ||
             (request.pastePreview?.length ?: 0) > 50
-        ) throw ApiException(HttpStatus.BAD_REQUEST, "Некорректные данные действия кандидата")
+        ) throw invalidCandidateActivity()
+        if (kind == "copy") validateCandidateCopy(request)
         val payload = CandidateKeyPayload(
             sessionId = participant.sessionId,
             displayName = participant.displayName,
@@ -2688,13 +2692,19 @@ class CollaborationService(
             pasteLength = request.pasteLength,
             pastePreview = request.pastePreview,
             sourceEventId = normalizeSourceEventId(request.sourceEventId),
+            copyLength = request.copyLength,
         )
-        val acceptance = keystrokePersistenceService.accept(roomId, payload) { lockedRoom ->
+        val verifySender: (Room) -> Unit = { lockedRoom ->
             // Authority may have changed while this action waited on the room row.
             if (requireConnectionId(inviteCode, request.sessionId, request.eventToken, requireEventToken = true) != connectionId ||
                 participant.admittedTeamId != lockedRoom.teamId ||
                 resolveCurrentParticipantRole(lockedRoom, participant) != RoomAccessService.RoomRole.CANDIDATE
             ) throw activityAccessDenied()
+        }
+        val acceptance = if (kind == "copy") {
+            keystrokePersistenceService.acceptCopy(roomId, payload, request.copyText, verifySender)
+        } else {
+            keystrokePersistenceService.accept(roomId, payload, verifySender)
         }
         if (!acceptance.created) return
         publishCandidateActivity(inviteCode, acceptance.payload)
@@ -2702,6 +2712,22 @@ class CollaborationService(
             roomProductMetricsProjector.recordMeaningfulCandidateActivity(roomId)
         }
     }
+
+    private fun validateCandidateCopy(request: RealtimeEventRequest) {
+        val length = request.copyLength ?: throw invalidCandidateActivity()
+        val validLength = when {
+            length <= 0 -> false
+            length > MAX_ACTIVITY_COPY_TEXT_LENGTH -> request.copyText == null
+            else -> request.copyText?.length == length
+        }
+        if (!validLength || request.sourceEventId == null ||
+            !request.key.isNullOrEmpty() || !request.keyCode.isNullOrEmpty() ||
+            request.ctrlKey == true || request.altKey == true || request.shiftKey == true || request.metaKey == true ||
+            request.pasteLength != null || request.pastePreview != null
+        ) throw invalidCandidateActivity()
+    }
+
+    private fun invalidCandidateActivity() = ApiException(HttpStatus.BAD_REQUEST, "Некорректные данные действия кандидата")
 
     fun publishCandidateActivity(inviteCode: String, event: CandidateKeyPayload) {
         roomState.computeIfPresent(inviteCode) { _, current ->
@@ -3840,6 +3866,7 @@ class CollaborationService(
     }
 
     private companion object {
+        const val MAX_ACTIVITY_COPY_TEXT_LENGTH = 1_000_000
         const val BRIEFING_FOCUS_ON_MARKER = "<!--briefing:focus=on-->"
         const val GUEST_RECONNECT_PREFIX = "grc1_"
         const val GUEST_RECONNECT_RANDOM_BYTES = 32

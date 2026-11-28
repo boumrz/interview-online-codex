@@ -24,6 +24,23 @@ function page(events: CandidateKeyInfo[], throughSequence: number, options: {
   };
 }
 
+test("activity history invalidates on relevant cross-tab credential changes and a local storage clear", async () => {
+  const { isActivityIdentityChange } = await loadHistory();
+  const localStorage = {} as Storage;
+  const sessionStorage = {} as Storage;
+  const ownerKey = "owner_token_room-1";
+  const matches = (key: string | null, storageArea = localStorage) =>
+    isActivityIdentityChange({ key, storageArea }, localStorage, ownerKey);
+
+  assert.equal(matches("auth_token"), true);
+  assert.equal(matches(ownerKey), true);
+  assert.equal(matches(null), true);
+  assert.equal(matches("owner_token_room-2"), false);
+  assert.equal(matches("editor_theme"), false);
+  assert.equal(matches("auth_token", sessionStorage), false);
+  assert.equal(matches(null, sessionStorage), false);
+});
+
 test("older pages keep their initial boundary while catch-up advances independently", async () => {
   const { createHistoryCursor, advanceHistoryCursor, historyPageQuery } = await loadHistory();
   const initial = advanceHistoryCursor(createHistoryCursor(), "latest", page([event(251), event(450)], 450, { nextBeforeSequence: 251 }));
@@ -113,4 +130,25 @@ test("older continuation cannot repeat its cursor or change the frozen upper bou
   assert.throws(() => advanceHistoryCursor(initial, "older", page([event(9)], 11)));
   assert.throws(() => advanceHistoryCursor(initial, "older", page([event(10)], 10, { nextBeforeSequence: 10 })));
   assert.throws(() => advanceHistoryCursor(initial, "older", page([event(1)], 10, { nextBeforeSequence: 0 })));
+});
+
+test("history accepts copy metadata and rejects an exposed or invalid copy payload", async () => {
+  const { parseActivityHistoryPage } = await loadHistory();
+  const copy = { ...event(1), eventKind: "copy", copyLength: 1_000_001 };
+  assert.deepEqual(parseActivityHistoryPage({ ...page([], 1), events: [copy] }).events, [copy]);
+  for (const invalid of [
+    { ...copy, copyLength: 0 },
+    { ...copy, copyLength: 1.5 },
+    { ...copy, copyLength: null },
+    { ...copy, copyText: "private copied code" },
+  ]) assert.throws(() => parseActivityHistoryPage({ ...page([], 1), events: [invalid] }));
+});
+
+test("copy detail preserves exact text and rejects an incomplete or malformed response", async () => {
+  const { parseActivityCopyText } = await import("../../src/features/room/candidateActivityHistory.ts");
+  const text = '  console.log("🧪");\r\n\0\t';
+  assert.equal(parseActivityCopyText({ text }, text.length), text);
+  for (const invalid of [null, { text: 4 }, { text: text.trim() }, {}]) {
+    assert.throws(() => parseActivityCopyText(invalid, text.length));
+  }
 });

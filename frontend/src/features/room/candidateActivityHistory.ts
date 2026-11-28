@@ -19,6 +19,15 @@ export type HistoryCursor = {
   readonly catchupThrough: number | null;
 };
 
+export function isActivityIdentityChange(
+  event: Pick<StorageEvent, "key" | "storageArea">,
+  localStorage: Storage,
+  ownerStorageKey: string,
+): boolean {
+  return event.storageArea === localStorage &&
+    (event.key === null || event.key === "auth_token" || event.key === ownerStorageKey);
+}
+
 export function createHistoryCursor(): HistoryCursor {
   return { confirmedThrough: null, olderBefore: null, olderThrough: null, catchupAfter: null, catchupThrough: null };
 }
@@ -80,7 +89,16 @@ function isHistoryEvent(value: unknown): value is CandidateKeyInfo {
     typeof value.timestampEpochMs === "number" && Number.isFinite(value.timestampEpochMs) &&
     (value.eventKind == null || typeof value.eventKind === "string") &&
     (value.pasteLength == null || typeof value.pasteLength === "number") &&
-    (value.pastePreview == null || typeof value.pastePreview === "string");
+    (value.pastePreview == null || typeof value.pastePreview === "string") &&
+    (value.eventKind === "copy" ? isSequence(value.copyLength) && value.copyLength > 0 : value.copyLength == null) &&
+    !Object.hasOwn(value, "copyText");
+}
+
+export function parseActivityCopyText(value: unknown, expectedLength: number): string {
+  if (!isRecord(value) || typeof value.text !== "string" || value.text.length !== expectedLength) {
+    throw new Error("Invalid copied code response");
+  }
+  return value.text;
 }
 
 /** Reject malformed data as a recoverable read error, never as empty history. */

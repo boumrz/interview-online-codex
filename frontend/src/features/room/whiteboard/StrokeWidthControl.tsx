@@ -7,10 +7,11 @@ import styles from "./WhiteboardTools.module.css";
 type Props = {
   readonly width: number;
   readonly color: string;
+  readonly zoom: number;
   readonly onWidth: (width: number) => void;
 };
 
-export function StrokeWidthControl({ width, color, onWidth }: Props) {
+export function StrokeWidthControl({ width, color, zoom, onWidth }: Props) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(String(width));
   const trigger = useRef<HTMLButtonElement>(null);
@@ -19,6 +20,7 @@ export function StrokeWidthControl({ width, color, onWidth }: Props) {
   const inputId = useId();
   const boundsId = useId();
   const sliderWidth = Math.min(MAX_QUICK_STROKE_WIDTH_PX, Math.max(MIN_QUICK_STROKE_WIDTH_PX, width));
+  const previewHeight = width * zoom;
 
   useEffect(() => { setDraft(String(width)); }, [width]);
 
@@ -82,12 +84,12 @@ export function StrokeWidthControl({ width, color, onWidth }: Props) {
             onClick={() => apply(value)}>{value} px</button>)}
         </div>
         <p id={boundsId} className={styles.widthHint}>Вручную: {MIN_STROKE_WIDTH_PX}–{MAX_STROKE_WIDTH_PX} px</p>
-        <p className={styles.widthHint}>При масштабе 100%</p>
+        <p className={styles.widthHint}>Число в px указано при 100%. Масштаб доски {Math.round(zoom * 100)}%.</p>
       </div>}
     >
       <button ref={trigger} type="button" className={styles.widthTrigger} title="Выбрать толщину линии"
         aria-label={`Толщина линии: ${width} px`} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? popupId : undefined}>
-        <span className={styles.widthSample} aria-hidden="true"><span style={{ height: Math.min(width, MAX_QUICK_STROKE_WIDTH_PX), backgroundColor: color }} /></span>
+        <span className={styles.widthSample} aria-hidden="true"><span style={{ height: Math.min(previewHeight, MAX_QUICK_STROKE_WIDTH_PX), backgroundColor: color }} /></span>
         <span className={styles.widthValue}>{width} px</span>
         <DownOutlined className={styles.widthArrow} aria-hidden="true" />
       </button>

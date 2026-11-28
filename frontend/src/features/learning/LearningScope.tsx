@@ -1054,7 +1054,14 @@ export function LearningHelpButton() {
   const onboarding = useContext(Onboarding);
   if (!context) return null;
   return (
-    <Tooltip title={context.busy ? null : "Помощь"} open={context.busy ? false : undefined} trigger={["hover", "focus"]}>
+    <Tooltip
+      title={context.busy ? null : "Помощь"}
+      open={context.busy ? false : undefined}
+      trigger={["hover", "focus"]}
+      motion={{ motionName: "" }}
+      mouseLeaveDelay={0}
+      destroyOnHidden
+    >
       <Button
         disabled={context.busy}
         aria-label="Помощь"

@@ -100,9 +100,34 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
   const [color, setColor] = useState(drawingColor);
   const [canClear, setCanClear] = useState(false);
   const [cursorView, setCursorView] = useState({ width: 0, height: 0, scale: 1, x: 0, y: 0 });
-  const cursorCallback = useRef(onCursor); cursorCallback.current = onCursor;
+  const cursorCallback = useRef(onCursor);
+  if (cursorCallback.current !== onCursor) {
+    pointer.current = null;
+    cursorCallback.current = onCursor;
+  }
   const getAppState = useCallback(() => sdkRef.current?.getAppState(), []);
   const { hostRef, previewRef, onAppStateChange } = usePenHover({ active, readOnly, getAppState });
+  const clearCursor = () => {
+    if (!pointer.current) return;
+    pointer.current = null;
+    cursorCallback.current?.(null);
+  };
+  const reportCursor = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!active || document.hidden || !document.hasFocus() || (event.pointerType === "touch" && event.buttons === 0)) return;
+    const { clientX, clientY } = event;
+    const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+    // Native controls and text layers can cover the canvas. The viewport still
+    // represents the same board, including while the SDK has pointer capture.
+    if (clientX < left || clientX >= right || clientY < top || clientY >= bottom) {
+      clearCursor();
+      return;
+    }
+    const state = getAppState();
+    if (!state) return;
+    const position = { clientX, clientY };
+    pointer.current = position;
+    cursorCallback.current?.(viewportCoordsToSceneCoords(position, state));
+  };
   const focusCanvas = useCallback(() => {
     hostRef.current?.querySelector<HTMLElement>(".excalidraw")?.focus({ preventScroll: true });
   }, [hostRef]);
@@ -307,6 +332,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
       activeTool={activeTool}
       color={color}
       strokeWidth={strokeWidth}
+      zoom={cursorView.scale}
       onWidth={width => {
         if (Number.isInteger(width) && width >= MIN_STROKE_WIDTH_PX && width <= MAX_STROKE_WIDTH_PX && supportsStrokeWidth(activeTool)) {
           widths.current[activeTool] = width;
@@ -331,20 +357,15 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
         event.preventDefault(); event.stopPropagation();
         if (active && !readOnly) void importImages(Array.from(event.dataTransfer.files), { clientX: event.clientX, clientY: event.clientY });
       }}
-      onPointerMoveCapture={event => {
-        if (event.target instanceof HTMLCanvasElement) {
-          pointer.current = { clientX: event.clientX, clientY: event.clientY };
-          const state = sdkRef.current?.getAppState();
-          if (active && state && (event.pointerType !== "touch" || event.buttons > 0)) cursorCallback.current?.(viewportCoordsToSceneCoords(pointer.current, state));
-        } else { pointer.current = null; cursorCallback.current?.(null); }
+      onPointerEnter={reportCursor}
+      onPointerMoveCapture={reportCursor}
+      onPointerDownCapture={reportCursor}
+      onPointerUpCapture={event => { if (event.pointerType === "touch") clearCursor(); }}
+      onPointerCancelCapture={clearCursor}
+      onPointerLeave={() => {
+        // A window switch can dispatch a pointerleave from the background page.
+        if (!document.hidden && document.hasFocus()) clearCursor();
       }}
-      onPointerDownCapture={event => {
-        const state = sdkRef.current?.getAppState();
-        if (active && state && event.target instanceof HTMLCanvasElement) cursorCallback.current?.(viewportCoordsToSceneCoords({ clientX: event.clientX, clientY: event.clientY }, state));
-      }}
-      onPointerUpCapture={event => { if (event.pointerType === "touch") { pointer.current = null; cursorCallback.current?.(null); } }}
-      onPointerCancel={() => cursorCallback.current?.(null)}
-      onPointerLeave={() => { pointer.current = null; cursorCallback.current?.(null); }}
       onContextMenuCapture={event => {
         if (event.target instanceof HTMLCanvasElement) { event.preventDefault(); event.stopPropagation(); }
       }}>

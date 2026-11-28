@@ -1310,6 +1310,21 @@
   line-height: 1.52;
 }
 
+.briefingPanel[data-mode="candidate"] .briefingMarkdown {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.briefingPanel[data-mode="candidate"] .briefingMarkdown a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.briefingPanel[data-mode="candidate"] .briefingMarkdown pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .briefingMarkdown h1,
 .briefingMarkdown h2,
 .briefingMarkdown h3,
@@ -2678,6 +2693,28 @@
 
 .contextConditionContent .briefingToolButton { flex: 0 0 auto; }
 .contextConditionContent .briefingEditorRoot { min-height: 0; }
+
+.briefingNaturalPreview {
+  display: flow-root;
+}
+
+.briefingPreviewPane:has(> .briefingNaturalPreview) {
+  scrollbar-gutter: stable;
+}
+
+@media (max-height: 850px) {
+  [data-room-context-mode="work"] .contextConditionContent .briefingPanel:not([data-expanded="on"]):has(> .briefingLimit:not([data-state="exceeded"])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(64px, 1fr);
+    align-items: center;
+  }
+
+  [data-room-context-mode="work"] .contextConditionContent .briefingSplit {
+    grid-column: 1 / -1;
+    align-self: stretch;
+  }
+}
 
 @media (max-width: 760px) {
   .contextConditionContent .briefingSplit { grid-template-columns: repeat(2, minmax(0, 1fr)); }

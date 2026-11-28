@@ -691,6 +691,7 @@ class RoomService(
                     timestampEpochMs = e.timestampEpochMs,
                     sourceEventId = e.sourceEventId,
                     acceptedSequence = e.acceptedSequence,
+                    copyLength = event.copyLength,
                 )
             }
     }

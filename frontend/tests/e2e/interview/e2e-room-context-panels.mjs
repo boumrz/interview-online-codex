@@ -759,6 +759,36 @@ async function assertContainedBy(container, locators, label) {
   }
 }
 
+async function assertWorkPanelsReachable(root, panels, label) {
+  if (await root.getAttribute("data-room-context-condition-scroll") !== "true") {
+    await assertContainedBy(root, panels, label);
+    return;
+  }
+
+  const before = await root.evaluate(element => ({
+    overflow: getComputedStyle(element).overflowY,
+    top: element.scrollTop,
+  }));
+  assert.equal(before.overflow, "auto", `${label}_ROOM_SCROLL_MISSING`);
+  const after = await root.evaluate(element => {
+    element.scrollTop = element.scrollHeight;
+    return {
+      top: element.scrollTop,
+      controlsBottom: element.firstElementChild.getBoundingClientRect().bottom,
+      pageScroll: [window.scrollX, window.scrollY],
+    };
+  });
+  assert.ok(after.top > 0, `${label}_ROOM_DID_NOT_SCROLL`);
+  assert.deepEqual(after.pageScroll, [0, 0], `${label}_PAGE_SCROLLED`);
+  await assertContainedBy(root, panels, label);
+  for (const [name, panel] of panels) {
+    const box = await panel.boundingBox();
+    assert.ok(box.y >= after.controlsBottom - 1, `${label}_${name}_OBSCURED_BY_CONTROLS`);
+    await assertTargetGeometry(panel, `${label}_${name}`);
+  }
+  await root.evaluate((element, top) => { element.scrollTop = top; }, before.top);
+}
+
 async function assertActiveMode(page, expectedMode, label) {
   const mode = { "Фокус": "focus", "Рабочий": "work", "Обзор": "overview" }[expectedMode];
   await page.waitForFunction(mode => document.querySelector("[data-room-context-mode]")?.getAttribute("data-room-context-mode") === mode, mode);
@@ -1588,6 +1618,12 @@ test("desktop/tablet viewport and zoom-equivalent matrix keeps honest automatic 
           width: Math.max(320, Math.floor(baseViewport.width / scale)),
           height: Math.max(300, Math.floor(baseViewport.height / scale)),
         };
+        if (baseViewport.width === 1440 && zoom === 200) {
+          const help = page.getByRole("button", { name: "Помощь", exact: true });
+          await help.focus();
+          await page.getByRole("tooltip").filter({ hasText: /^Помощь$/ }).waitFor();
+          await help.blur();
+        }
         await page.setViewportSize(effective);
         await settleLayout(page);
         const geometry = await page.evaluate(() => ({
@@ -1772,7 +1808,7 @@ test("usable container geometry, automatic panels and focus transfer stay truthf
   }
 });
 
-test("1320x640 room root keeps automatic Work panels contained", { timeout: 30_000 }, async () => {
+test("1320x640 room root keeps automatic Work panels reachable", { timeout: 30_000 }, async () => {
   const { context, page } = await openRoom({ auth: fixtures.owner, room: fixtures.room, viewport: { width: 1440, height: 900 } });
   try {
     const root = page.locator("[data-room-context-mode]");
@@ -1787,8 +1823,15 @@ test("1320x640 room root keeps automatic Work panels contained", { timeout: 30_0
     }
     await assertActiveMode(page, "Рабочий", "AUTO_WORK_BOUNDARY");
     await openSurface(page, "Условие", [fixtures.tasks[0]]);
-    const panels = [["Редактор", await surfaceRegion(page, "Редактор")], ["Условие", await surfaceRegion(page, "Условие")]];
-    await assertContainedBy(root, panels, "AUTO_WORK_BOUNDARY");
+    const editor = await surfaceRegion(page, "Редактор");
+    const condition = await surfaceRegion(page, "Условие");
+    const code = editor.locator('[data-testid="room-code-editor-host"] .cm-editor');
+    const codeBox = await code.boundingBox();
+    assert.ok(codeBox.height >= 320, "AUTO_WORK_BOUNDARY_CODE_TOO_SHORT");
+    assert.ok(codeBox.y + 24 <= rootBox.y + rootBox.height, "AUTO_WORK_BOUNDARY_CODE_START_HIDDEN");
+    const panels = [["Редактор", editor], ["Условие", condition]];
+    await assertContainedBy(root, [["Условие", condition]], "AUTO_WORK_BOUNDARY");
+    await assertWorkPanelsReachable(root, [["Редактор", editor], ["Код", code]], "AUTO_WORK_BOUNDARY");
     await assertNoPairwiseOverlap(panels, "AUTO_WORK_BOUNDARY");
   } finally { await closeRoomContext(context); }
 });
@@ -1807,9 +1850,15 @@ test("automatic Work Focus Work reflow preserves active chat and readable geomet
       assert.deepEqual((await visibleSurfaceRegions(page)).sort(), (narrow ? ["Чат"] : ["Редактор", "Чат"]).sort(), "AUTO_REFLOW_VISIBLE_REGIONS_WRONG");
       const panels = [["Чат", await surfaceRegion(page, "Чат")]];
       if (!narrow) panels.push(["Редактор", await surfaceRegion(page, "Редактор")]);
-      await assertContainedBy(page.locator("[data-room-context-mode]"), panels, "AUTO_CHAT_REFLOW");
+      const root = page.locator("[data-room-context-mode]");
+      const composerInput = page.getByTestId("room-notes-input");
+      if (narrow) {
+        await assertContainedBy(root, panels, "AUTO_CHAT_REFLOW");
+      } else {
+        await assertWorkPanelsReachable(root, [...panels, ["Поле сообщения", composerInput]], "AUTO_CHAT_REFLOW");
+      }
       await assertNoPairwiseOverlap(panels, "AUTO_CHAT_REFLOW");
-      const composer = await page.locator('[data-testid="room-notes-input"]').boundingBox();
+      const composer = await composerInput.boundingBox();
       const history = await page.getByRole("log", { name: "История чата интервьюеров", exact: true }).boundingBox();
       assert.ok(composer?.height > 0 && history?.height >= 120, "AUTO_CHAT_UNREADABLE");
     }

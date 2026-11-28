@@ -82,6 +82,7 @@ type Geometry = {
 
 const OVERVIEW_MIN_SURFACE_WIDTH = 240 + 480 + 320 + 20;
 const OVERVIEW_MIN_SURFACE_HEIGHT = 240 + 320 + 10;
+const WIDE_CONDITION_DEFAULT_HEIGHT = 340;
 
 type RoomContextValue = {
   activeSurface: RoomContextSurfaceName;
@@ -328,14 +329,17 @@ export function RoomContextPanels({
   headerAction,
   layoutKey,
   showCondition = true,
+  conditionPreview,
 }: {
   children: ReactNode;
   headerAction?: ReactNode;
   layoutKey?: string;
   showCondition?: boolean;
+  conditionPreview?: HTMLDivElement | null;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const surfaceGridRef = useRef<HTMLDivElement | null>(null);
+  const conditionSectionRef = useRef<HTMLDivElement | null>(null);
   const conditionOwnsFocusRef = useRef(false);
   const editorReturnRequestedRef = useRef(false);
   const sidebarOpenRef = useRef<HTMLButtonElement | null>(null);
@@ -359,6 +363,7 @@ export function RoomContextPanels({
   const availableAuxiliarySurfaces = AUXILIARY_SURFACES;
   const [conditionExpanded, setConditionExpanded] = useState(true);
   const [conditionHeight, setConditionHeight] = useState<number | null>(null);
+  const [conditionFit, setConditionFit] = useState<{ preview: HTMLDivElement; height: number } | null>(null);
   const childSurfaces = React.Children.toArray(children);
   const conditionChildren = childSurfaces.filter(child => React.isValidElement<{ name?: RoomContextSurfaceName }>(child) && child.props.name === "condition");
   const tabbedChildren = childSurfaces.filter(child => !React.isValidElement<{ name?: RoomContextSurfaceName }>(child) || child.props.name !== "condition");
@@ -467,22 +472,60 @@ export function RoomContextPanels({
   // Reserve the editor minimum and enough room for 320px of sidebar content
   // plus its compact header. Keep this budget unchanged when collapsed so the
   // independent condition does not jump in height.
-  const workMinimumHeight = 400;
-  // The automatic size leaves the editor visible without scrolling. Explicit
-  // resizing has a wider range; the editor keeps its minimum height and the
-  // room itself scrolls when the participant chooses a larger condition.
-  const automaticConditionMaximum = mode === "focus"
+  const workMinimumHeight = 376;
+  const conditionFitWithoutScroll = mode === "focus"
     ? Math.max(80, Math.floor(Math.min(geometry.conditionSpace - 180, (window.visualViewport?.height ?? window.innerHeight) * 0.35)))
     : Math.max(80, geometry.conditionSpace - workMinimumHeight);
-  const automaticConditionBounds = { min: Math.min(160, automaticConditionMaximum), max: automaticConditionMaximum };
-  const conditionBounds = { min: automaticConditionBounds.min, max: Math.max(mode === "focus" ? 240 : automaticConditionBounds.min, geometry.conditionSpace - 180) };
+  const wideCondition = mode === "work";
+  // Keep the start of the workspace visible when growing automatically.
+  // If both areas need more room, the workspace keeps its working height in the local scroll.
+  const automaticConditionMaximum = wideCondition
+    ? Math.min(620, Math.max(WIDE_CONDITION_DEFAULT_HEIGHT, geometry.conditionSpace - 100))
+    : conditionFitWithoutScroll;
+  const manualConditionMinimum = Math.min(160, conditionFitWithoutScroll);
+  const conditionBounds = {
+    min: manualConditionMinimum,
+    max: wideCondition
+      ? Math.max(automaticConditionMaximum, geometry.conditionSpace - 90)
+      : Math.max(mode === "focus" ? 240 : manualConditionMinimum, geometry.conditionSpace - 180),
+  };
+  const fittedHeight = conditionFit && conditionFit.preview === conditionPreview ? conditionFit.height : 0;
+  const automaticHeight = wideCondition
+    ? clampSplitValue(fittedHeight, { min: WIDE_CONDITION_DEFAULT_HEIGHT, max: automaticConditionMaximum })
+    : Math.min(mode === "focus" ? 240 : 480, automaticConditionMaximum);
   const resolvedConditionHeight = conditionHeight === null
-    ? clampSplitValue(240, automaticConditionBounds)
+    ? automaticHeight
     : clampSplitValue(conditionHeight, conditionBounds);
   const conditionNeedsRoomScroll = showCondition && conditionExpanded
-    && (mode === "work"
+    && (wideCondition
       ? resolvedConditionHeight + workMinimumHeight > geometry.conditionSpace
       : conditionHeight !== null && resolvedConditionHeight > automaticConditionMaximum);
+
+  useLayoutEffect(() => {
+    const pane = conditionPreview?.parentElement;
+    const section = conditionSectionRef.current;
+    if (!wideCondition || !showCondition || !conditionExpanded || conditionHeight !== null
+      || !conditionPreview || !pane || !section) return;
+
+    const measure = () => {
+      if (!conditionPreview.getClientRects().length || conditionPreview.closest('[data-expanded="on"]')) return;
+      const paneStyle = window.getComputedStyle(pane);
+      const inset = parseFloat(paneStyle.paddingTop) + parseFloat(paneStyle.paddingBottom)
+        + parseFloat(paneStyle.borderTopWidth) + parseFloat(paneStyle.borderBottomWidth);
+      // Replace the stretched pane height with the preview's intrinsic height.
+      const chrome = section.getBoundingClientRect().height - pane.getBoundingClientRect().height + inset;
+      const height = Math.ceil(Math.max(0, chrome) + conditionPreview.getBoundingClientRect().height);
+      setConditionFit(current => current?.preview === conditionPreview && current.height === height
+        ? current : { preview: conditionPreview, height });
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(conditionPreview);
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, [conditionExpanded, conditionHeight, conditionPreview, showCondition, wideCondition]);
   const overviewRightBounds = overviewRightColumnBounds(geometry.surfaceWidth);
   const overviewChatBounds = overviewChatHeightBounds(geometry.surfaceHeight);
   const resolvedWorkAuxiliaryWidth = workBounds ? clampSplitValue(workAuxiliaryWidth, workBounds) : null;
@@ -679,7 +722,7 @@ export function RoomContextPanels({
       </div>
 
       <RoomContext.Provider value={contextValue}>
-        {conditionChildren.length > 0 ? <div className={styles.conditionSection} hidden={!showCondition} data-condition-expanded={conditionExpanded ? "true" : "false"} style={{ height: conditionExpanded ? resolvedConditionHeight : 36 }}
+        {conditionChildren.length > 0 ? <div ref={conditionSectionRef} className={styles.conditionSection} hidden={!showCondition} data-condition-expanded={conditionExpanded ? "true" : "false"} style={{ height: conditionExpanded ? resolvedConditionHeight : 36 }}
           onFocusCapture={() => { conditionOwnsFocusRef.current = true; }}
           onBlurCapture={event => {
             if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) conditionOwnsFocusRef.current = false;

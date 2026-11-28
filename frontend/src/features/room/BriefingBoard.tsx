@@ -68,6 +68,7 @@ export type BriefingBoardProps = {
   value: string;
   /** Stable document/access identity; ordinary typing must not change it. */
   previewDocumentKey?: string;
+  conditionPreviewRef?: React.Ref<HTMLDivElement>;
   onChange?: (value: string) => void;
   readOnly?: boolean;
   /**
@@ -112,6 +113,7 @@ export function BriefingBoard({
   mode,
   value,
   previewDocumentKey,
+  conditionPreviewRef,
   onChange,
   readOnly = false,
   focusMode = false,
@@ -120,6 +122,7 @@ export function BriefingBoard({
   learningFullscreen = false,
 }: BriefingBoardProps) {
   const editorRef = useRef<MarkdownEditorHandle | null>(null);
+  const candidatePreviewRef = useRef<HTMLDivElement>(null);
   /**
    * Локальный «fullscreen»: разворачивает панель брифинга поверх
    * комнаты на весь viewport. Состояние локальное у каждого участника
@@ -133,6 +136,16 @@ export function BriefingBoard({
     : undefined;
   const preview = useMarkdownPreview(value, JSON.stringify([previewDocumentKey ?? "", mode]));
   const emptyText = "Условие не добавлено";
+  const previewContent = <MarkdownPreviewContent
+    preview={preview}
+    className={roomPageStyles.briefingMarkdown}
+    emptyText={emptyText}
+    emptyContent={<Text className={roomPageStyles.briefingEmpty}>{emptyText}</Text>}
+    visualOnly={mode === "candidate"}
+  />;
+  const previewBody = conditionPreviewRef
+    ? <div className={roomPageStyles.briefingNaturalPreview} ref={conditionPreviewRef}>{previewContent}</div>
+    : previewContent;
   const markdownLength = useMemo(
     () => value.includes("\u0000") ? value.replace(/\u0000/g, "").length : value.length,
     [value],
@@ -149,6 +162,26 @@ export function BriefingBoard({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [isExpanded]);
+
+  useEffect(() => {
+    if (mode !== "candidate") return;
+
+    const preventConditionCopy = (event: ClipboardEvent) => {
+      const condition = candidatePreviewRef.current;
+      const selection = document.getSelection();
+      if (!condition || !selection || selection.isCollapsed) return;
+
+      for (let index = 0; index < selection.rangeCount; index += 1) {
+        if (!selection.getRangeAt(index).intersectsNode(condition)) continue;
+        event.preventDefault();
+        return;
+      }
+    };
+
+    // A page-wide selection can include the condition even when copy starts outside it.
+    document.addEventListener("copy", preventConditionCopy, true);
+    return () => document.removeEventListener("copy", preventConditionCopy, true);
+  }, [mode]);
 
   const applyWrap = useCallback(
     (prefix: string, suffix: string, placeholder: string) => {
@@ -456,7 +489,7 @@ export function BriefingBoard({
               data-testid="room-markdown-preview"
               aria-busy={preview.loading}
             >
-              <MarkdownPreviewContent preview={preview} className={roomPageStyles.briefingMarkdown} emptyText={emptyText} emptyContent={<Text className={roomPageStyles.briefingEmpty}>{emptyText}</Text>} />
+              {previewBody}
             </div>
           </div>
         </>
@@ -499,11 +532,15 @@ export function BriefingBoard({
             </Tooltip>
           </div>
           <div
+            ref={candidatePreviewRef}
             className={roomPageStyles.briefingPreviewPane}
             data-testid="room-markdown-preview"
             aria-busy={preview.loading}
+            aria-label={mode === "candidate" ? "Условие задачи" : undefined}
+            role={mode === "candidate" ? "region" : undefined}
+            tabIndex={mode === "candidate" && preview.html ? 0 : undefined}
           >
-            <MarkdownPreviewContent preview={preview} className={roomPageStyles.briefingMarkdown} emptyText={emptyText} emptyContent={<Text className={roomPageStyles.briefingEmpty}>{emptyText}</Text>} />
+            {previewBody}
           </div>
         </>
       )}

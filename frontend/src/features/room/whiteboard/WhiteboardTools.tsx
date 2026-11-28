@@ -30,13 +30,14 @@ type Props = {
   activeTool: string;
   color: string;
   strokeWidth?: number;
+  zoom: number;
   onWidth(width: number): void;
   onSelect(tool: WhiteboardTool): void;
   onPointerSelect(): void;
   onColor(color: string): void;
 };
 
-export function WhiteboardTools({ activeTool, color, strokeWidth, onWidth, onSelect, onPointerSelect, onColor, canClear, onClear, importing, onImage }: Props) {
+export function WhiteboardTools({ activeTool, color, strokeWidth, zoom, onWidth, onSelect, onPointerSelect, onColor, canClear, onClear, importing, onImage }: Props) {
   const group = useId();
   return <div className={styles.bar} role="group" aria-label="Инструменты доски" data-learning-anchor="room-whiteboard-tools">
     {tools.map(({ type, label, icon: Icon }) => <label key={type} className={styles.tool} title={type === "selection" ? "Выделить и переместить объекты" : label}>
@@ -53,7 +54,7 @@ export function WhiteboardTools({ activeTool, color, strokeWidth, onWidth, onSel
       <PictureOutlined aria-hidden="true" />
       <span className={styles.caption}>Изображение</span>
     </button>
-    {strokeWidth !== undefined && <StrokeWidthControl key={activeTool} width={strokeWidth} color={color} onWidth={onWidth} />}
+    {strokeWidth !== undefined && <StrokeWidthControl key={activeTool} width={strokeWidth} color={color} zoom={zoom} onWidth={onWidth} />}
     <label className={styles.color} title="Цвет рисования">
       <input type="color" aria-label="Цвет рисования" value={color} onChange={event => onColor(event.target.value)} />
     </label>

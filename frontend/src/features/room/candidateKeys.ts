@@ -20,6 +20,7 @@
  * - `tab_hidden` — вкладка стала скрытой (переключение на другую вкладку
  *   внутри браузера, сворачивание окна).
  * - `tab_visible` — вкладка снова видна.
+ * - `copy` — кандидат скопировал текст из редактора кода.
  */
 export type CandidateKeyEventKind =
   | "keydown"
@@ -27,7 +28,15 @@ export type CandidateKeyEventKind =
   | "window_focus"
   | "tab_hidden"
   | "tab_visible"
-  | "paste";
+  | "paste"
+  | "copy";
+
+export const MAX_COPY_TEXT_LENGTH = 1_000_000;
+
+export type CodeCopyPayload = {
+  copyLength: number;
+  copyText?: string;
+};
 
 export type CandidateKeyInfo = {
   /**
@@ -57,6 +66,7 @@ export type CandidateKeyInfo = {
   eventKind?: CandidateKeyEventKind | string;
   pasteLength?: number;
   pastePreview?: string;
+  copyLength?: number;
 };
 
 export type KeyPressPayload = {
@@ -69,6 +79,8 @@ export type KeyPressPayload = {
   eventKind?: CandidateKeyEventKind;
   pasteLength?: number;
   pastePreview?: string;
+  copyLength?: number;
+  copyText?: string;
 };
 
 /**
@@ -208,6 +220,8 @@ export function formatCandidateKey(event: CandidateKeyInfo): string {
         return "Возврат на вкладку";
       case "paste":
         return `Вставка: ${(event as CandidateKeyInfo & { pasteLength?: number }).pasteLength ?? 0} симв.`;
+      case "copy":
+        return `Копирование кода: ${event.copyLength ?? 0} симв.`;
       default:
         return prefix ? `${prefix}${eventKind}` : eventKind;
     }

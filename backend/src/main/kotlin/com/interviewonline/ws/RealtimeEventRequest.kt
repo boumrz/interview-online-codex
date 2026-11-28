@@ -80,4 +80,6 @@ data class RealtimeEventRequest(
     val pastePreview: String? = null,
     /** Stable UUID generated at source capture and reused for retries. */
     val sourceEventId: String? = null,
+    val copyLength: Int? = null,
+    val copyText: String? = null,
 )

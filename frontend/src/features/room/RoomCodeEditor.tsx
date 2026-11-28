@@ -49,7 +49,8 @@ import {
 } from "./yjsCodec";
 import { isPlaintextLanguage, normalizeRoomLanguage } from "./roomLanguage";
 import { roomSyncLog } from "./roomSyncLog";
-import type { KeyPressPayload } from "./candidateKeys";
+import type { CodeCopyPayload, KeyPressPayload } from "./candidateKeys";
+import { codeCopyDetectionExtension } from "./codeCopyDetection";
 import { pasteDetectionExtension } from "./pasteDetection";
 import type { PastePayload } from "./pasteDetection";
 import roomPageStyles from "../../pages/RoomPage.module.css";
@@ -99,6 +100,7 @@ export type RoomCodeEditorProps = {
   onEditorValueChange: (value: string) => void;
   onKeyPress: (payload: KeyPressPayload) => void;
   onPaste?: (payload: PastePayload) => void;
+  onCopy?: (payload: CodeCopyPayload) => void;
 };
 
 /**
@@ -138,6 +140,7 @@ export function RoomCodeEditor({
   onEditorValueChange,
   onKeyPress,
   onPaste,
+  onCopy,
 }: RoomCodeEditorProps) {
   type CmHostElement = HTMLDivElement & {
     __roomEditorView?: EditorView | null;
@@ -153,6 +156,8 @@ export function RoomCodeEditor({
   const onYjsUpdateRef = useRef(onYjsUpdate);
   const onEditorValueChangeRef = useRef(onEditorValueChange);
   const onKeyPressRef = useRef(onKeyPress);
+  const onCopyRef = useRef(onCopy);
+  onCopyRef.current = onCopy;
   const readOnlyCompartmentRef = useRef(new Compartment());
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
@@ -433,6 +438,9 @@ export function RoomCodeEditor({
             },
           }),
           ...(onPaste && !readOnly ? [pasteDetectionExtension(onPaste)] : []),
+          ...(onCopy ? [codeCopyDetectionExtension(payload => {
+            if (!readOnlyRef.current) onCopyRef.current?.(payload);
+          })] : []),
         ],
       }),
       parent: hostRef.current,

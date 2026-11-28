@@ -90,13 +90,13 @@ async function waitScene(room, predicate) {
   } while (Date.now() < deadline);
   assert.fail(`Pen profile scene not accepted; sequence=${scene?.sequence}, elements=${scene?.elements.length}`);
 }
-async function point(page, dx) {
+async function point(page, dx, vertical = .67) {
   const bounds = await page.getByTestId('room-whiteboard-canvas').locator('canvas.interactive').boundingBox();
   const viewport = page.viewportSize();
   assert.ok(bounds && viewport);
   const left = Math.max(0, bounds.x), right = Math.min(viewport.width, bounds.x + bounds.width);
   const top = Math.max(0, bounds.y), bottom = Math.min(viewport.height, bounds.y + bounds.height);
-  const p = { x: Math.round(left + (right - left) * .65 + dx), y: Math.round(top + (bottom - top) * .67) };
+  const p = { x: Math.round(left + (right - left) * .65 + dx), y: Math.round(top + (bottom - top) * vertical) };
   await page.waitForFunction(({ x, y }) => document.elementFromPoint(x, y)?.matches('canvas.interactive'), p);
   return p;
 }
@@ -139,6 +139,78 @@ async function exported(page, label) {
   return Buffer.concat(chunks);
 }
 
+async function renderedStrokeWidths(page, start, color) {
+  return page.evaluate(({ start, color }) => {
+    const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+    const canvases = [...document.querySelectorAll('[data-testid="room-whiteboard-canvas"] canvas')].filter(canvas => {
+      const rect = canvas.getBoundingClientRect();
+      return canvas.width && canvas.height && rect.width && rect.height;
+    });
+    return [32, 96].map(dx => Math.max(...canvases.map(canvas => {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width, scaleY = canvas.height / rect.height;
+      const x = Math.round((start.x + dx - rect.left) * scaleX);
+      const y = Math.round((start.y - rect.top - 35) * scaleY);
+      const pixels = canvas.getContext('2d').getImageData(x, y, 1, Math.round(70 * scaleY)).data;
+      let matched = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i + 3] > 180 && rgb.every((channel, offset) => Math.abs(pixels[i + offset] - channel) < 20)) matched++;
+      }
+      return matched / scaleY;
+    })));
+  }, { start, color });
+}
+
+test('образец толщины 4 и 32 px соответствует отрисованному штриху при 100% и 50%', { timeout: 60000 }, async () => {
+  const browser = await chromium.launch();
+  try {
+    const doc = await room();
+    const { page, cdp } = await participant(browser, doc, true);
+    await board(page);
+    await saved(page);
+    const surface = panel(page).getByTestId('room-whiteboard-canvas');
+    const color = await panel(page).getByTestId('room-drawing-color').getAttribute('data-color');
+    const readings = [];
+    for (const zoom of [100, 50]) {
+      if (zoom === 50) {
+        for (let step = 0; step < 5; step++) await surface.locator('.zoom-out-button').click();
+        await surface.getByText('50%', { exact: true }).waitFor();
+      }
+      for (const width of [4, 32]) {
+        await pixelWidth(page, width);
+        const trigger = page.getByRole('button', { name: `Толщина линии: ${width} px`, exact: true });
+        const sample = await trigger.locator(':scope > span[aria-hidden="true"] > span').boundingBox();
+        assert.ok(sample);
+        const start = await point(page, zoom === 100 ? -230 : 100, width === 4 ? .38 : .72);
+        const pointerType = width === 4 ? 'mouse' : 'pen';
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...start, button: 'left', buttons: 1, pointerType, force: .12 });
+        for (let dx = 4; dx <= 128; dx += 4) {
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x + dx, y: start.y, buttons: 1, pointerType, force: dx < 64 ? .12 : .92 });
+          await page.evaluate(() => new Promise(requestAnimationFrame));
+        }
+        const pixels = await renderedStrokeWidths(page, start, color);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: start.x + 128, y: start.y, button: 'left', buttons: 0, pointerType, force: 0 });
+        readings.push({ zoom, width, preview: sample.height, pixels });
+      }
+    }
+    for (const result of readings) {
+      const expected = result.width * result.zoom / 100;
+      assert.ok(result.pixels.every(pixels => Math.abs(pixels - expected) <= 1), `native stroke matches zoom: ${JSON.stringify(readings)}`);
+      assert.ok(Math.abs(result.preview - expected) < .1, `preview matches actual stroke: ${JSON.stringify(readings)}`);
+    }
+    for (let step = 0; step < 7; step++) await surface.locator('.zoom-in-button').click();
+    await surface.getByText('120%', { exact: true }).waitFor();
+    const wideTrigger = page.getByRole('button', { name: 'Толщина линии: 32 px', exact: true });
+    const toolbarSample = await wideTrigger.locator(':scope > span[aria-hidden="true"] > span').boundingBox();
+    assert.equal(toolbarSample?.height, 32);
+    await wideTrigger.click();
+    const dialog = page.getByRole('dialog', { name: 'Толщина линии', exact: true });
+    await dialog.waitFor();
+    assert.equal(await dialog.getByRole('button', { name: '32 px', exact: true }).getAttribute('aria-pressed'), 'true');
+    assert.equal(await dialog.locator('span[style*="background-color"]').count(), 0, 'the brush sample belongs on the toolbar button');
+  } finally { await browser.close(); }
+});
+
 test('перо с разным нажимом рисует одинаковую толщину уже до отпускания', { timeout: 60000 }, async () => {
   const browser = await chromium.launch();
   try {
@@ -155,25 +227,7 @@ test('перо с разным нажимом рисует одинаковую 
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x + dx, y: start.y, buttons: 1, pointerType: 'pen', force: dx < 64 ? .12 : .92 });
       await page.evaluate(() => new Promise(requestAnimationFrame));
     }
-    const thicknesses = await page.evaluate(({ start, color }) => {
-      const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
-      const canvases = [...document.querySelectorAll('[data-testid="room-whiteboard-canvas"] canvas')].filter(canvas => {
-        const rect = canvas.getBoundingClientRect();
-        return canvas.width && canvas.height && rect.width && rect.height;
-      });
-      return [32, 96].map(dx => Math.max(...canvases.map(canvas => {
-        const rect = canvas.getBoundingClientRect();
-        const scaleX = canvas.width / rect.width, scaleY = canvas.height / rect.height;
-        const x = Math.round((start.x + dx - rect.left) * scaleX);
-        const y = Math.round((start.y - rect.top - 35) * scaleY);
-        const pixels = canvas.getContext('2d').getImageData(x, y, 1, Math.round(70 * scaleY)).data;
-        let matched = 0;
-        for (let i = 0; i < pixels.length; i += 4) {
-          if (pixels[i + 3] > 180 && rgb.every((channel, offset) => Math.abs(pixels[i + offset] - channel) < 20)) matched++;
-        }
-        return matched / scaleY;
-      })));
-    }, { start, color });
+    const thicknesses = await renderedStrokeWidths(page, start, color);
     assert.ok(thicknesses.every(width => width >= 14 && width <= 17), '16 px is rendered as an approximately 16 px stroke: ' + JSON.stringify(thicknesses));
     assert.ok(Math.abs(thicknesses[0] - thicknesses[1]) <= 1, JSON.stringify(thicknesses));
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: start.x + 128, y: start.y, button: 'left', buttons: 0, pointerType: 'pen', force: 0 });
