@@ -702,6 +702,18 @@
   }
 }
 
+@media (max-width: 999px), (max-height: 650px) {
+  .root[data-room-context-mode="focus"]:has(> .surfaceGrid > [data-room-context-surface="editor"][data-room-context-visible="true"] [data-room-editor-whiteboard="true"]) {
+    overflow-y: auto;
+  }
+
+  .root[data-room-context-mode="focus"]:has(> .surfaceGrid > [data-room-context-surface="editor"][data-room-context-visible="true"] [data-room-editor-whiteboard="true"]) > .surfaceGrid {
+    /* The drawing toolbar and navigation can each wrap to multiple rows. */
+    min-height: calc(var(--room-work-min-height, 376px) + var(--room-grid-padding-bottom));
+    flex: 1 0 calc(var(--room-work-min-height, 376px) + var(--room-grid-padding-bottom));
+  }
+}
+
 @media (max-height: 439px) {
   .root {
     /* Keep a small rounding reserve at 200% zoom: fractional CSS pixels in

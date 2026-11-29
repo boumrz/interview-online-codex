@@ -1,4 +1,4 @@
-export const MIN_WHITEBOARD_ZOOM = 0.001;
+export const MIN_MANUAL_WHITEBOARD_ZOOM = 0.05;
 export const MAX_WHITEBOARD_ZOOM = 30;
 
 const CLOSE_ZOOM_STEP = 0.1;
@@ -12,7 +12,8 @@ export function stepWhiteboardZoom(zoom: number, direction: 1 | -1): number {
     next = zoom <= CLOSE_ZOOM_STEP ? zoom / OVERVIEW_STEP_RATIO : Math.max(CLOSE_ZOOM_STEP, zoom - CLOSE_ZOOM_STEP);
   }
   const rounded = Number(next.toFixed(6));
-  return Math.min(MAX_WHITEBOARD_ZOOM, Math.max(MIN_WHITEBOARD_ZOOM, rounded));
+  const lowerBound = Math.min(zoom, MIN_MANUAL_WHITEBOARD_ZOOM);
+  return Math.min(MAX_WHITEBOARD_ZOOM, Math.max(lowerBound, rounded));
 }
 
 export function formatWhiteboardZoom(zoom: number): string {

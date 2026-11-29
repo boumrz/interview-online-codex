@@ -806,9 +806,8 @@ test('два автора рисуют одновременно, своё Undo �
     assert.equal(await owner.page.evaluate(() => [...Object.values(localStorage), ...Object.values(sessionStorage)].some(value => /Рукописное объяснение|"pressures"|"freedraw"/.test(value))), false, 'scene content is not recovery storage');
     assert.deepEqual([...owner.external, ...candidate.external, ...late.external], [], 'fonts and exports remain local');
     assert.ok(concurrent.sequence > 0);
-    // A late join fits the small test scene to the embedded canvas. Show the
-    // same real document at a readable user-selected 100% for review captures.
-    await owner.page.getByTestId('room-whiteboard-canvas').locator('.reset-zoom-button').click();
+    // Restore a readable view of the document for the review captures.
+    await panel(owner.page).getByRole('button', { name: 'Сбросить масштаб к 100%', exact: true }).click();
     await owner.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await owner.page.screenshot({ path: '/tmp/interhub-whiteboard-collaboration.png' });
     await panel(owner.page).getByRole('button', { name: 'На весь экран', exact: true }).click();

@@ -1,7 +1,7 @@
 import "./excalidrawAssets";
 import { CanvasCursors } from "../CanvasCursors";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { CaptureUpdateAction, Excalidraw, FONT_FAMILY, convertToExcalidrawElements, exportToBlob, exportToSvg, isInvisiblySmallElement, newElementWith, reconcileElements, restoreElements, serializeAsJSON, viewportCoordsToSceneCoords } from "@excalidraw/excalidraw";
+import { CaptureUpdateAction, Excalidraw, FONT_FAMILY, convertToExcalidrawElements, exportToBlob, exportToSvg, getCommonBounds, isInvisiblySmallElement, newElementWith, reconcileElements, restoreElements, serializeAsJSON, viewportCoordsToSceneCoords } from "@excalidraw/excalidraw";
 import type { ExcalidrawElement, OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types";
 import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile";
 import type { AppState, BinaryFiles, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
@@ -88,17 +88,90 @@ function setViewportZoom(sdk: ExcalidrawImperativeAPI, nextZoom: number) {
   });
 }
 
-function fitWhiteboard(sdk: ExcalidrawImperativeAPI, navigation: HTMLDivElement | null,
-  elements?: Parameters<ExcalidrawImperativeAPI["scrollToContent"]>[0]) {
+function navigationBottomInset(navigation: HTMLDivElement | null) {
   const surface = navigation?.parentElement;
-  if (!navigation?.offsetHeight || !surface) {
-    sdk.scrollToContent(elements, { fitToViewport: true, animate: false });
-    return;
-  }
+  if (!navigation?.offsetHeight || !surface) return 0;
   const { top, bottom } = surface.getBoundingClientRect();
   const dockInset = Math.max(0, bottom - navigation.getBoundingClientRect().top + 8);
-  const bottomInset = Math.min(dockInset, Math.max(0, bottom - top - 64));
-  sdk.scrollToContent(elements, { fitToViewport: true, animate: false, viewportZoomFactor: 0.94, maxZoom: 1,
+  return Math.min(dockInset, Math.max(0, bottom - top - 8));
+}
+
+function oversizedStrokeAnchor(element: ExcalidrawElement) {
+  let centerX = element.width / 2;
+  let centerY = element.height / 2;
+  let point: readonly number[] | undefined;
+  switch (element.type) {
+    case "rectangle":
+    case "ellipse":
+    case "diamond":
+    case "frame":
+    case "magicframe":
+      point = [centerX, 0];
+      break;
+    case "freedraw":
+    case "line":
+    case "arrow": {
+      // Paths can extend left/up from their first point, unlike shapes.
+      const [left, top, right, bottom] = getCommonBounds([{ ...element, angle: 0 as typeof element.angle }]);
+      centerX = (left + right) / 2 - element.x;
+      centerY = (top + bottom) / 2 - element.y;
+      point = element.points[0];
+      break;
+    }
+  }
+  if (!point) return undefined;
+  const x = point[0] - centerX, y = point[1] - centerY;
+  const cos = Math.cos(element.angle), sin = Math.sin(element.angle);
+  return {
+    x: element.x + centerX + x * cos - y * sin,
+    y: element.y + centerY + x * sin + y * cos,
+  };
+}
+
+function centerWhiteboardContent(sdk: ExcalidrawImperativeAPI, navigation: HTMLDivElement | null, targetZoom: number,
+  elements: readonly ExcalidrawElement[] = sdk.getSceneElements()) {
+  if (!elements.length) {
+    setViewportZoom(sdk, targetZoom);
+    return;
+  }
+
+  const { width, height, scrollX, scrollY, zoom } = sdk.getAppState();
+  const bottomInset = navigationBottomInset(navigation);
+  const visibleHeight = height - bottomInset;
+  const exceedsViewport = ([left, top, right, bottom]: ReturnType<typeof getCommonBounds>) =>
+    (right - left) * targetZoom > width || (bottom - top) * targetZoom > visibleHeight;
+  let target = elements;
+  if (exceedsViewport(getCommonBounds(elements))) {
+    // On a wide board the midpoint may be empty at 100%. Center the closest
+    // actual object, keeping the user's part of the board in view.
+    const centerX = width / (2 * zoom.value) - scrollX;
+    const centerY = visibleHeight / (2 * zoom.value) - scrollY;
+    let closest = elements[0];
+    let bestDistance = Infinity;
+    for (const element of elements) {
+      const [x1, y1, x2, y2] = getCommonBounds([element]);
+      const distance = Math.hypot(centerX - (x1 + x2) / 2, centerY - (y1 + y2) / 2);
+      if (distance < bestDistance) {
+        closest = element;
+        bestDistance = distance;
+      }
+    }
+    target = [closest];
+    // The middle of an oversized outline may contain no ink at all.
+    const anchor = exceedsViewport(getCommonBounds(target)) && oversizedStrokeAnchor(closest);
+    if (anchor) {
+      sdk.updateScene({
+        appState: {
+          zoom: { value: targetZoom as AppState["zoom"]["value"] },
+          scrollX: width / (2 * targetZoom) - anchor.x,
+          scrollY: visibleHeight / (2 * targetZoom) - anchor.y,
+        },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      return;
+    }
+  }
+  sdk.scrollToContent(target, { fitToViewport: true, animate: false, minZoom: targetZoom, maxZoom: targetZoom,
     canvasOffsets: { bottom: bottomInset } });
 }
 
@@ -330,8 +403,9 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
         // remote-update cycle while a local stroke or text entry is in flight.
         if (replaceLocal || !unchanged) sdk.updateScene({ elements: next, captureUpdate: CaptureUpdateAction.NEVER });
         if (replaceLocal || firstScene) sdk.history.clear();
-        if (firstScene && next.some(element => !element.isDeleted)) {
-          fitWhiteboard(sdk, navigationRef.current, next);
+        if (firstScene) {
+          const visible = next.filter(element => !element.isDeleted);
+          if (visible.length) centerWhiteboardContent(sdk, navigationRef.current, 1, visible);
         }
         firstScene = false;
       },
@@ -471,8 +545,15 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
           const sdk = sdkRef.current;
           if (sdk) setViewportZoom(sdk, stepWhiteboardZoom(sdk.getAppState().zoom.value, direction));
         }}
-        onReset={() => { const sdk = sdkRef.current; if (sdk) setViewportZoom(sdk, 1); }}
-        onFit={() => { const sdk = sdkRef.current; if (sdk) fitWhiteboard(sdk, navigationRef.current); }}
+        onReset={() => { const sdk = sdkRef.current; if (sdk) centerWhiteboardContent(sdk, navigationRef.current, 1); }}
+        onReturn={() => {
+          const sdk = sdkRef.current;
+          if (sdk) centerWhiteboardContent(sdk, navigationRef.current, sdk.getAppState().zoom.value);
+        }}
+        onFit={() => {
+          sdkRef.current?.scrollToContent(undefined, { fitToViewport: true, animate: false, viewportZoomFactor: 0.94, maxZoom: 1,
+            canvasOffsets: { bottom: navigationBottomInset(navigationRef.current) } });
+        }}
       />}
       <CanvasCursors cursors={cursors} width={cursorView.width} height={cursorView.height} project={point => ({ x: point.x * cursorView.scale + cursorView.x, y: point.y * cursorView.scale + cursorView.y })} />
       <span ref={previewRef} className={penHoverStyles.preview} data-testid="whiteboard-pen-hover" aria-hidden="true" hidden />

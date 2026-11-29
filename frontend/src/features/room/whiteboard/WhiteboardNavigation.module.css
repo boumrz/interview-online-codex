@@ -4,7 +4,7 @@
   z-index: 9;
   inset-inline-end: calc(8px + env(safe-area-inset-right, 0px));
   inset-block-end: calc(8px + env(safe-area-inset-bottom, 0px));
-  display: none;
+  display: flex;
   flex-wrap: wrap;
   gap: 2px;
   max-inline-size: calc(100% - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
@@ -35,24 +35,38 @@
 .command:focus-visible { outline: 2px solid var(--app-focus); outline-offset: -2px; }
 .command[aria-pressed="true"] { background: var(--app-selected-bg); color: var(--app-selected-text); }
 .command:disabled { opacity: .45; cursor: default; }
-.scale { min-inline-size: 56px; font-variant-numeric: tabular-nums; }
-.fitLabel { display: none; }
+.scale { flex-direction: column; gap: 0; min-inline-size: 56px; font-variant-numeric: tabular-nums; }
+.readout { font-size: 11px; color: var(--app-muted); line-height: 1.15; }
+.resetLabel { display: flex; align-items: center; gap: 4px; }
+.touchZoom, .fitLabel, .returnLabel { display: none; }
 
-:global(.excalidraw--mobile) ~ .navigation { display: flex; }
+:global(.excalidraw--mobile) ~ .navigation .touchZoom:not([hidden]) { display: inline-flex; }
 
 @media (hover: hover) {
   .command:enabled:hover:not([aria-pressed="true"]) { background: var(--app-surface-soft); }
 }
 @media (any-pointer: coarse) {
-  .navigation { display: flex; }
+  .touchZoom:not([hidden]) { display: inline-flex; }
 }
 @container (max-width: 730px) {
-  .navigation { display: flex; }
+  .touchZoom:not([hidden]) { display: inline-flex; }
 }
-@container (min-width: 430px) {
+@container (min-width: 480px) {
   .fitLabel { display: inline; }
 }
-@container (max-width: 360px) {
+@container (min-width: 760px) {
+  .returnLabel { display: inline; }
+}
+@container (max-width: 420px) {
+  .navigation {
+    gap: 1px;
+    inset-inline-end: calc(4px + env(safe-area-inset-right, 0px));
+    max-inline-size: calc(100% - 8px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  }
+  .scale { min-inline-size: 44px; padding-inline: 3px; }
+  .resetLabel > :global(.anticon) { display: none; }
+}
+@container (max-width: 361px) {
   /* Keep the SDK history buttons reachable below the dock. */
   .navigation[data-editable="true"] { inset-block-end: calc(64px + env(safe-area-inset-bottom, 0px)); }
 }

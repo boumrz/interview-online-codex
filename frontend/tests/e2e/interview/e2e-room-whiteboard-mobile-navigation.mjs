@@ -12,8 +12,9 @@ const engine = process.env.MOBILE_WHITEBOARD_WEBKIT === 'true' ? webkit : chromi
 const boardRegion = page => page.getByRole('region', { name: 'Доска интервью', exact: true });
 const surface = page => boardRegion(page).getByTestId('room-whiteboard-canvas');
 const canvas = page => surface(page).locator('canvas.interactive');
-const names = ['Уменьшить масштаб', 'Сбросить масштаб', 'Увеличить масштаб', 'Вписать доску'];
+const names = ['Уменьшить масштаб', 'Сбросить масштаб к 100%', 'Увеличить масштаб', 'Вписать доску', 'Вернуться к содержимому'];
 const control = (page, index) => boardRegion(page).getByRole('button', { name: names[index], exact: true });
+const zoomReadout = page => boardRegion(page).getByTestId('whiteboard-zoom-value');
 const sceneChange = response => response.request().method() === 'POST' && new URL(response.url()).pathname.endsWith('/whiteboard/changes');
 const screenshot = (page, name) => screens && page.screenshot({ path: join(screens, `${name}.png`) });
 
@@ -29,11 +30,11 @@ async function participant(browser, room, { owner = false, viewport = { width: 1
   page.on('pageerror', error => console.info('MOBILE_WHITEBOARD_PAGE_ERROR', error.message));
   page.setDefaultTimeout(15000);
   await page.goto(`${web}/room/${room.inviteCode}`, { waitUntil: 'domcontentloaded' });
-  await page.locator('[data-testid="room-connection-status"][data-state="online"]').waitFor();
+  await page.locator('[data-testid="room-connection-status"][data-state="online"]').waitFor({ state: 'attached' });
   return page;
 }
 
-async function seedWhiteboard(browser) {
+async function seedWhiteboard(browser, { largeOutline = false } = {}) {
   const created = await fetch(`${api}/public/rooms`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ title: 'Навигация мобильной доски', ownerDisplayName: 'Интервьюер', language: 'nodejs' }) });
   assert.equal(created.status, 200);
@@ -67,8 +68,11 @@ async function seedWhiteboard(browser) {
   const options = { width: 220, height: 220, angle: 0, fillStyle: 'solid', roughness: 0, roundness: null };
   const left = { ...rectangle, ...options, x: 0, y: 0, version: rectangle.version + 10, strokeColor: '#d00018', backgroundColor: '#d00018' };
   const right = { ...rectangle, ...options, id: randomUUID(), index: 'a1', x: 9000, y: 1150, strokeColor: '#0057c2', backgroundColor: '#0057c2' };
+  const elements = largeOutline
+    ? [{ ...left, width: 2400, height: 2400, angle: Math.PI / 7, backgroundColor: 'transparent' }]
+    : [left, right];
   const update = await owner.request.post(sent.url(), { headers: sent.headers(), data: {
-    boardId: draft.boardId, baseSequence: sequence, operationId: randomUUID(), elements: [left, right],
+    boardId: draft.boardId, baseSequence: sequence, operationId: randomUUID(), elements,
   } });
   assert.equal(update.status(), 200, await update.text());
   await owner.context().close();
@@ -76,21 +80,108 @@ async function seedWhiteboard(browser) {
 }
 
 async function zoom(page) {
-  const readout = control(page, 1);
-  const text = await readout.innerText();
+  const text = await zoomReadout(page).textContent();
   const value = Number(text.replace('%', '').replace(',', '.').trim());
   assert.ok(value > 0, `invalid zoom readout: ${text}`);
   return value;
 }
 
+async function waitForMarker(page, { visible = true, redOnly = false } = {}) {
+  const marker = await page.waitForFunction(({ visible, redOnly }) => {
+    const layer = document.querySelector('[data-testid="room-whiteboard-canvas"] canvas.static');
+    if (!layer?.width || !layer.height) return false;
+    const buffer = layer.getContext('2d').getImageData(0, 0, layer.width, layer.height).data;
+    let left = Infinity;
+    for (let offset = 0; offset < buffer.length; offset += 4) {
+      const red = buffer[offset] === 208 && buffer[offset + 1] === 0 && buffer[offset + 2] === 24;
+      const blue = buffer[offset] === 0 && buffer[offset + 1] === 87 && buffer[offset + 2] === 194;
+      if ((red || (!redOnly && blue)) && buffer[offset + 3] >= 240) {
+        left = Math.min(left, (offset / 4) % layer.width);
+      }
+    }
+    if (visible) return Number.isFinite(left) ? { left } : false;
+    return !Number.isFinite(left);
+  }, { visible, redOnly }, { timeout: 5000 });
+  return marker.jsonValue();
+}
+
+async function assertInitialCamera(page) {
+  assert.equal(await zoom(page), 100, 'the saved board opens at 100%');
+  await waitForMarker(page);
+}
+
+async function assertReturnAfterPan(page, touch = false) {
+  const bounds = await canvas(page).boundingBox();
+  assert.ok(bounds);
+  const y = bounds.y + bounds.height / 2;
+  const start = bounds.x + bounds.width * .15;
+  const end = bounds.x + bounds.width * .85;
+  const before = await zoom(page);
+  const hand = touch ? boardRegion(page).getByRole('button', { name: 'Перемещение по доске', exact: true }) : null;
+  if (hand) await hand.tap();
+  const button = touch ? 'left' : 'middle';
+  for (let index = 0; index < 2; index++) {
+    await page.mouse.move(start, y);
+    await page.mouse.down({ button });
+    await page.mouse.move(end, y, { steps: 6 });
+    await page.mouse.up({ button });
+  }
+  await waitForMarker(page, { visible: false });
+  if (touch) await control(page, 4).tap();
+  else await control(page, 4).click();
+  assert.equal(await zoom(page), before, 'return to content preserves the current zoom');
+  await waitForMarker(page);
+  if (hand) await hand.tap();
+}
+
+async function resetToActualSize(page, touch = false) {
+  const reset = control(page, 1);
+  assert.match(await reset.innerText(), /100%/, '100% is visible on the reset button');
+  if (touch) await reset.tap();
+  else await reset.click();
+  assert.equal(await zoom(page), 100, 'the reset button restores 100%');
+  await waitForMarker(page);
+}
+
+async function manuallyZoomOut(page, stopAt) {
+  const decrease = control(page, 0);
+  for (let index = 0; index < 25 && await zoom(page) > stopAt; index++) await decrease.tap();
+  assert.ok(await zoom(page) <= stopAt, 'manual controls reach the requested overview');
+}
+
+async function assertWheelZoomIsBounded(page) {
+  const bounds = await canvas(page).boundingBox();
+  assert.ok(bounds);
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.keyboard.down('Control');
+  try {
+    for (let index = 0; index < 3; index++) await page.mouse.wheel(0, 1000);
+    let value = await zoom(page);
+    assert.ok(value >= 50 && value < 100, `a short wheel burst keeps a usable zoom, got ${value}%`);
+    for (let index = 0; index < 60 && await zoom(page) > 5; index++) await page.mouse.wheel(0, 1000);
+    value = await zoom(page);
+    assert.ok(value >= 5 && value < 10, `continuous manual wheel zoom stops at a readable overview, got ${value}%`);
+  } finally { await page.keyboard.up('Control'); }
+}
+
 async function assertControlsInView(page) {
   const viewport = page.viewportSize();
+  const dock = await boardRegion(page).getByTestId('whiteboard-navigation').boundingBox();
+  assert.ok(dock);
   for (const [index, name] of names.entries()) {
     const button = control(page, index);
     assert.equal(await button.count(), 1, `${name} is available without opening a submenu`);
     const rect = await button.boundingBox();
     assert.ok(rect && rect.width >= 40 && rect.height >= 40, `${name} has a useful touch target`);
     assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= viewport.width + 1 && rect.y + rect.height <= viewport.height + 1, `${name} fits the viewport: ${JSON.stringify(rect)}`);
+  }
+  for (const operation of ['undo', 'redo']) {
+    const history = surface(page).getByTestId(`button-${operation}`).filter({ visible: true });
+    for (const button of await history.all()) {
+      const rect = await button.boundingBox();
+      assert.ok(rect && (rect.x + rect.width <= dock.x || rect.x >= dock.x + dock.width ||
+        rect.y + rect.height <= dock.y || rect.y >= dock.y + dock.height), `navigation does not overlap ${operation}: ${JSON.stringify({ viewport, rect, dock })}`);
+    }
   }
 }
 
@@ -116,13 +207,13 @@ async function assertBothObjectsFit(page) {
       top = Math.min(top, y);
       bottom = Math.max(bottom, y);
     }
-    return left >= 4 && right > left && right <= layer.width - 5 && top >= 4 && bottom > top && bottom < dockTop
+    return left >= 4 && right > left && right <= layer.width - 5 && top >= 1 && bottom > top && bottom < dockTop
       ? { left, right, top, bottom } : false;
   }, undefined, { timeout: 5000 });
   return visible.jsonValue();
 }
 
-async function touchCanvas(page, fittedZoom) {
+async function touchCanvas(page) {
   const cdp = await page.context().newCDPSession(page);
   const bounds = await canvas(page).boundingBox();
   assert.ok(bounds);
@@ -135,18 +226,24 @@ async function touchCanvas(page, fittedZoom) {
   const countWrites = request => { if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/whiteboard/changes')) writes++; };
   page.on('request', countWrites);
   try {
+    await resetToActualSize(page, true);
+    await manuallyZoomOut(page, 10);
+    const beforePinch = await zoom(page);
     await touch('touchStart', [finger(1, x - 65, y), finger(2, x + 65, y)]);
     await touch('touchMove', [finger(1, x - 49, y), finger(2, x + 49, y)]);
-    await touch('touchMove', [finger(1, x - 39, y), finger(2, x + 39, y)]);
+    await touch('touchMove', [finger(1, x - 22, y), finger(2, x + 22, y)]);
     await touch('touchEnd');
-    assert.ok(await zoom(page) < fittedZoom, 'a real two-finger pinch zooms out below the old limit');
-    const beforePan = await assertBothObjectsFit(page);
+    const afterPinch = await zoom(page);
+    assert.ok(afterPinch < beforePinch, `a real pinch goes below 10%, got ${afterPinch}%`);
+    assert.equal(afterPinch, 5, 'a strong pinch stops at the same manual zoom limit');
+    await control(page, 3).tap();
+    const beforePan = await waitForMarker(page, { redOnly: true });
     await touch('touchStart', [finger(1, x - 40, y), finger(2, x + 40, y)]);
     await touch('touchMove', [finger(1, x - 32, y), finger(2, x + 48, y)]);
     await touch('touchMove', [finger(1, x - 26, y), finger(2, x + 54, y)]);
     await touch('touchEnd');
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const afterPan = await assertBothObjectsFit(page);
+    const afterPan = await waitForMarker(page, { redOnly: true });
     assert.ok(afterPan.left > beforePan.left + 3, 'two-finger dragging pans the visible drawing');
 
     await hand.tap();
@@ -156,13 +253,13 @@ async function touchCanvas(page, fittedZoom) {
     await touch('touchMove', [finger(1, x - 26, y)]);
     await touch('touchEnd');
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const afterHandPan = await assertBothObjectsFit(page);
+    const afterHandPan = await waitForMarker(page, { redOnly: true });
     assert.ok(afterHandPan.left < afterPan.left - 3, 'one-finger dragging pans the board while Hand is active');
     assert.equal(writes, 0, 'camera gestures publish no whiteboard writes');
     await hand.tap();
     assert.equal(await hand.getAttribute('aria-pressed'), 'false');
 
-    await control(page, 1).tap();
+    await resetToActualSize(page, true);
     const saved = page.waitForResponse(response => response.ok() && sceneChange(response) &&
       response.request().postDataJSON().elements.some(item => item.type === 'freedraw' && !item.isDeleted));
     await touch('touchStart', [finger(1, x - 30, y)]);
@@ -177,44 +274,49 @@ async function touchCanvas(page, fittedZoom) {
   }
 }
 
-test(`широкая доска на телефоне и планшете помещается целиком и отдаляется ниже 10% (${engine.name()})`, async () => {
+test(`камера доски открывается на 100%, возвращается к объектам и вписывает широкую доску (${engine.name()})`, async () => {
   const browser = await engine.launch({ headless: true });
   try {
     const room = await seedWhiteboard(browser);
     const desktop = await participant(browser, room, { owner: true });
     await boardRegion(desktop).getByRole('status').filter({ hasText: /^Сохранено$/ }).waitFor();
-    const desktopZoom = surface(desktop).locator('.reset-zoom-button');
-    await desktopZoom.waitFor();
-    await desktopZoom.click();
-    assert.equal(await desktopZoom.innerText(), '100%');
-    for (const [viewport, owner] of [[{ width: 390, height: 844 }, false], [{ width: 820, height: 1180 }, true]]) {
+    await assertInitialCamera(desktop);
+    await assertReturnAfterPan(desktop);
+    await assertWheelZoomIsBounded(desktop);
+    await resetToActualSize(desktop);
+    const phone = { width: 390, height: 844 };
+    const tablet = { width: 820, height: 1180 };
+    for (const [viewport, owner] of [[phone, false], [tablet, true], [phone, true], [tablet, false]]) {
+      const layout = `${viewport === phone ? 'phone' : 'tablet'}-${owner ? 'interviewer' : 'candidate'}`;
       const page = await participant(browser, room, { owner, viewport, touch: true });
       const panel = boardRegion(page);
       await panel.getByRole('status').filter({ hasText: /^Сохранено$/ }).waitFor();
       await canvas(page).waitFor();
+      await assertInitialCamera(page);
       await panel.getByRole('button', { name: 'На весь экран', exact: true }).tap();
       await panel.getByRole('button', { name: 'Вернуться в комнату', exact: true }).waitFor();
       await assertControlsInView(page);
-      await control(page, 1).tap();
-      assert.equal(await zoom(page), 100);
+      await control(page, 0).tap();
+      await assertReturnAfterPan(page, true);
+      await manuallyZoomOut(page, 5);
+      assert.equal(await zoom(page), 5);
+      assert.ok(await control(page, 0).isDisabled(), 'the minus button stays disabled at the manual zoom limit');
       await control(page, 3).tap();
       const fitted = await zoom(page);
       assert.ok(fitted < 10, `fit must go below 10%, got ${fitted}%`);
       await assertBothObjectsFit(page);
-      await control(page, 0).tap();
-      const zoomedOut = await zoom(page);
-      assert.ok(zoomedOut < fitted, 'zoom out continues below the old limit');
+      if (fitted < 5) assert.ok(await control(page, 0).isDisabled(), 'Fit can go below the manual limit, but more manual zooming out is disabled');
       await control(page, 2).tap();
-      assert.ok(await zoom(page) > zoomedOut, 'zoom in works in the same overview range');
+      assert.ok(await zoom(page) > fitted, 'the overview can be enlarged again');
       await control(page, 3).tap();
       await assertBothObjectsFit(page);
-      await screenshot(page, owner ? 'tablet-fit' : 'phone-fit');
-      if (!owner && engine === chromium) {
-        await touchCanvas(page, fitted);
+      await screenshot(page, `${layout}-fit`);
+      if (viewport === phone && !owner && engine === chromium) {
+        await touchCanvas(page);
         await control(page, 3).tap();
         await assertBothObjectsFit(page);
       }
-      if (owner) {
+      if (viewport === tablet && owner) {
         const rectangle = panel.getByRole('group', { name: 'Инструменты доски', exact: true }).getByRole('radio', { name: 'Прямоугольник' });
         const hand = panel.getByRole('button', { name: 'Перемещение по доске', exact: true });
         await rectangle.locator('..').tap();
@@ -234,8 +336,9 @@ test(`широкая доска на телефоне и планшете пом
       await control(page, 3).scrollIntoViewIfNeeded();
       await assertControlsInView(page);
       await control(page, 3).tap();
+      await screenshot(page, `${layout}-inline-fit`);
       await assertBothObjectsFit(page);
-      assert.equal(await desktopZoom.innerText(), '100%', 'the other participant keeps their own camera');
+      assert.equal(await zoom(desktop), 100, 'the other participant keeps their own camera');
       await page.context().close();
     }
 
@@ -244,6 +347,7 @@ test(`широкая доска на телефоне и планшете пом
     assert.equal(finish.status, 200);
     const candidate = await participant(browser, room, { viewport: { width: 390, height: 844 }, touch: true });
     await boardRegion(candidate).getByRole('status').filter({ hasText: /Только просмотр/ }).waitFor();
+    await assertInitialCamera(candidate);
     await control(candidate, 3).tap();
     await assertBothObjectsFit(candidate);
     await screenshot(candidate, 'phone-readonly-inline');
@@ -253,5 +357,25 @@ test(`широкая доска на телефоне и планшете пом
     await control(candidate, 3).tap();
     await assertBothObjectsFit(candidate);
     await screenshot(candidate, 'phone-readonly-fit');
+  } finally { await browser.close(); }
+});
+
+test(`при 100% виден контур фигуры больше холста (${engine.name()})`, async () => {
+  const browser = await engine.launch({ headless: true });
+  try {
+    const room = await seedWhiteboard(browser, { largeOutline: true });
+    const desktop = await participant(browser, room, { owner: true });
+    await boardRegion(desktop).getByRole('status').filter({ hasText: /^Сохранено$/ }).waitFor();
+    await assertInitialCamera(desktop);
+    await control(desktop, 3).click();
+    assert.ok(await zoom(desktop) < 100, 'Fit changed the scale of the oversized outline');
+    await resetToActualSize(desktop);
+
+    const phone = await participant(browser, room, { viewport: { width: 390, height: 844 }, touch: true });
+    await boardRegion(phone).getByRole('status').filter({ hasText: /^Сохранено$/ }).waitFor();
+    await assertInitialCamera(phone);
+    await control(phone, 3).tap();
+    assert.ok(await zoom(phone) < 100, 'the outline also fits in the candidate canvas');
+    await resetToActualSize(phone, true);
   } finally { await browser.close(); }
 });

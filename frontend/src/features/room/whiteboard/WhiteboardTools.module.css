@@ -69,22 +69,24 @@
 .surface :global(.welcome-screen-center),
 .surface :global(.popover:has(> .context-menu)),
 .surface :global(.App-mobile-menu),
+.surface :global(.scroll-back-to-content),
 .surface :global(.App-toolbar-content) > :not(:has([data-testid="button-undo"])) {
   display: none !important;
 }
 .surface :global(.App-bottom-bar) { width: auto; right: auto; }
-.surface :global(.App-bottom-bar:not(:has([data-testid="button-undo"], .scroll-back-to-content))) { display: none; }
+.surface :global(.App-bottom-bar:not(:has([data-testid="button-undo"]))) { display: none; }
 
 /* The touch dock provides its own viewport commands. Keep native history. */
-.surface :global(.excalidraw--mobile .scroll-back-to-content),
-.surface :global(.excalidraw--mobile .App-bottom-bar:not(:has([data-testid="button-undo"]))) {
-  display: none;
-}
 @media (any-pointer: coarse) {
-  .surface :global(.zoom-actions), .surface :global(.scroll-back-to-content) { display: none; }
+  .surface :global(.zoom-actions) { display: none; }
 }
 @container (max-width: 730px) {
-  .surface :global(.zoom-actions), .surface :global(.scroll-back-to-content) { display: none; }
+  .surface :global(.zoom-actions) { display: none; }
+}
+@container (362px <= width <= 420px) {
+  /* At this width the history and navigation fit on one row without SDK padding. */
+  .surface :global(.App-bottom-bar) { margin-inline-start: 4px !important; }
+  .surface :global(.App-toolbar-content) { padding-inline: 0; }
 }
 
 .widthControl {

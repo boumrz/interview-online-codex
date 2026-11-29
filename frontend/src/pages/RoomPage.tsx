@@ -4682,6 +4682,7 @@ function OwnerLayout({
         <RoomContextSurface name="editor">
           <Box
             className={styles.contextEditorWorkspace}
+            data-room-editor-whiteboard={whiteboardMode ? "true" : undefined}
             data-testid="room-current-local-step-context"
             data-step-index={
               localWorkspacePreview?.stepIndex ?? merged.currentStep

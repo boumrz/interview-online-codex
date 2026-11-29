@@ -21,7 +21,12 @@ const builds = {
     action: name => new RegExp(`var actionZoom${name} = register\\([\\s\\S]+?nextZoom: ([^\\n]+)`),
     readout: /className: "reset-zoom-button zoom-button"[\s\S]+?children: \[\s*([^\n]+),\s*"%"/,
     actionNames: ["getNormalizedZoom", "ZOOM_STEP", "appState"],
-    inputPaths: [/getNormalizedZoom\(initialScale \* scaleFactor\)/, /getNormalizedZoom\(initialScale \* event\.scale\)/, /getNormalizedZoom\(newZoom\)/],
+    pointerPinch: /const nextZoom = scaleFactor \? (.*) : this\.state\.zoom\.value;/,
+    gesturePinch: /"onGestureChange",[\s\S]+?nextZoom: ([^\n]+)/,
+    pointerNames: ["getNormalizedZoom", "initialScale", "scaleFactor"],
+    gestureNames: ["getNormalizedZoom", "initialScale", "event"],
+    wheel: /"handleWheel", withBatchedUpdates\(\s*([\s\S]+?)\n    \)\);/,
+    wheelNames: ["HTMLCanvasElement", "HTMLTextAreaElement", "HTMLIFrameElement", "KEYS", "isPanning", "ZOOM_STEP", "getStateForZoom", "getNormalizedZoom"],
   },
   prod: {
     chunk: "chunk-K2UTITRG.js",
@@ -33,7 +38,12 @@ const builds = {
     action: name => new RegExp(`name:"zoom${name}"[\\s\\S]+?nextZoom:([\\s\\S]+?)},o\\)`),
     readout: /className:"reset-zoom-button zoom-button"[\s\S]+?children:\[([^\n]+?),"%"\]/,
     actionNames: ["Ao", "Fn", "o"],
-    inputPaths: [/\.initialDistance,T=x\?Ao\(r\*x\)/, /nextZoom:Ao\(r\*t\.scale\)/, /nextZoom:Ao\(c\)\},m\),shouldCacheIgnoreZoom:!0/],
+    pointerPinch: /\.initialDistance,T=x\?([^;]+):this\.state\.zoom\.value;/,
+    gesturePinch: /"onGestureChange",[\s\S]+?nextZoom:([^}]+)\},n\)/,
+    pointerNames: ["Ao", "r", "x"],
+    gestureNames: ["Ao", "r", "t"],
+    wheel: /"handleWheel",Fe\(([\s\S]+?)\)\);C\(this,"savePointer"/,
+    wheelNames: ["HTMLCanvasElement", "HTMLTextAreaElement", "HTMLIFrameElement", "y", "ll", "Fn", "Qo", "Ao"],
   },
 };
 
@@ -55,11 +65,51 @@ for (const [build, contract] of Object.entries(builds)) {
   const [step, min, max] = constants.slice(1).map(Number);
   const normalize = evaluate(expression(chunk, contract.normalize), contract.normalizeNames, [clamp, round, min, max]);
 
-  test(`${build} wheel and pinch share the native zoom range below 10%`, () => {
-    for (const inputPath of contract.inputPaths) assert.match(editor, inputPath);
-    assert.equal(normalize(.035), .035);
-    assert.equal(normalize(0), .001);
-    assert.equal(normalize(31), 30);
+  test(`${build} touch and Safari pinch stop at 5%, while pinching in from Fit stays smooth`, () => {
+    const pointerPinch = (zoom, scale) => evaluate(expression(editor, contract.pointerPinch), contract.pointerNames, [normalize, zoom, scale]);
+    const gesturePinch = (zoom, scale) => evaluate(expression(editor, contract.gesturePinch), contract.gestureNames, [normalize, zoom, { scale }]);
+    for (const pinch of [pointerPinch, gesturePinch]) {
+      assert.equal(pinch(.1, .8), .08);
+      assert.equal(pinch(.1, .1), .05);
+      assert.equal(pinch(.035, .5), .035);
+      assert.equal(pinch(.035, 1.2), .042);
+      assert.equal(pinch(10, 4), 30);
+    }
+  });
+
+  test(`${build} modifier wheel scales smoothly without zooming past 5%, while plain wheel pans`, () => {
+    const Canvas = class {};
+    const runWheel = new Function(...contract.wheelNames, `return (${expression(editor, contract.wheel)});`);
+    const applyWheel = (zoom, deltaY, deltaMode = 0, modifier = { ctrlKey: true }) => {
+      const state = { zoom: { value: zoom }, scrollX: 4, scrollY: 8, height: 500 };
+      const camera = { x: 95, y: 65 };
+      const editor = {
+        state, lastViewportPosition: camera,
+        translateCanvas(update) { Object.assign(state, update(state)); },
+        resetShouldCacheIgnoreZoomDebounced() {},
+      };
+      const stateForZoom = ({ viewportX, viewportY, nextZoom }) => {
+        assert.deepEqual({ x: viewportX, y: viewportY }, camera);
+        return { zoom: { value: nextZoom } };
+      };
+      runWheel.call(editor, Canvas, class {}, class {}, { CTRL_OR_CMD: "ctrlKey" }, false, step, stateForZoom, normalize)(
+        { target: new Canvas(), deltaX: 0, deltaY, deltaMode, preventDefault() {}, ...modifier },
+      );
+      return state;
+    };
+    const firstStep = applyWheel(.1, 120).zoom.value;
+    assert.ok(firstStep > .09 && firstStep < .1, `a fast wheel tick at 10% must stay above 9%, got ${firstStep}`);
+    assert.ok(Math.abs(applyWheel(1, 120).zoom.value / 10 - firstStep) < 1e-6);
+    assert.equal(applyWheel(.7, 2, 1).zoom.value, applyWheel(.7, 32).zoom.value);
+    let zoom = .1;
+    for (let tick = 0; tick < 100; tick++) zoom = applyWheel(zoom, 120, 0, { metaKey: true }).zoom.value;
+    assert.equal(zoom, .05);
+    assert.equal(applyWheel(.035, 120).zoom.value, .035);
+    assert.ok(applyWheel(.035, -120).zoom.value > .035 && applyWheel(.035, -120).zoom.value < .05);
+    assert.equal(applyWheel(30, -120).zoom.value, 30);
+    const plain = applyWheel(.5, 20, 0, {});
+    assert.equal(plain.zoom.value, .5);
+    assert.equal(plain.scrollY, -32);
   });
 
   test(`${build} fit preserves a fractional overview scale and the normal larger step`, () => {
@@ -80,6 +130,10 @@ for (const [build, contract] of Object.entries(builds)) {
     assert.equal(Number(readout(.5)), 50);
     assert.equal(change("Out", .15), .1);
     assert.equal(change("Out", .1), .08);
+    assert.equal(change("Out", .055), .05);
+    assert.equal(change("Out", .05), .05);
+    assert.equal(change("Out", .035), .035);
+    assert.equal(change("In", .035), .04375);
     assert.equal(change("In", .08), .1);
     assert.equal(change("In", .1), .2);
     assert.equal(change("Out", .6), .5);

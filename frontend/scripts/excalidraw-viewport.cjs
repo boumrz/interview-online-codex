@@ -1,5 +1,9 @@
-// Excalidraw 0.18.1 uses the same normalizer for touch, wheel, and the
-// viewport actions. Keep its camera math and change the allowed overview.
+// Excalidraw 0.18.1 uses the same normalizer for manual zoom and Fit. Give the
+// overview its full range while limiting direct input at the point of use.
+const MANUAL_MIN_ZOOM = 0.05;
+const WHEEL_MAX_DELTA = 48;
+const WHEEL_ZOOM_SENSITIVITY = 700;
+
 module.exports = function extendViewport(source) {
   function replace(pattern, replacement) {
     if (source.match(pattern)?.length !== 1) {
@@ -20,6 +24,9 @@ module.exports = function extendViewport(source) {
   const zoom = dev ? "appState.zoom.value" : "o.zoom.value";
   const step = dev ? "ZOOM_STEP" : "Fn";
   const normalize = dev ? "getNormalizedZoom" : "Ao";
+  // An explicit Fit can already be below the manual limit. Use the initial
+  // scale as the floor for that input so outward movement never jumps in.
+  const manualZoom = (start, target) => `${normalize}(Math.max(Math.min(${start},${MANUAL_MIN_ZOOM}),${target}))`;
   const fit = dev ? "adjustedZoomValue" : "E";
   const roundFit = dev ? 'roundToStep(adjustedZoomValue, ZOOM_STEP, "floor")' : 'Ph(E,Fn,"floor")';
 
@@ -30,10 +37,31 @@ module.exports = function extendViewport(source) {
 
   // Regular steps stay the same, then shrink proportionally on the overview.
   replace(dev ? /getNormalizedZoom\(appState\.zoom\.value \+ ZOOM_STEP\)/g : /Ao\(o\.zoom\.value\+Fn\)/g,
-    `${normalize}(${zoom}<${step}?Math.min(${step},${zoom}*1.25):${zoom}+${step})`);
+    manualZoom(zoom, `${zoom}<${step}?Math.min(${step},${zoom}*1.25):${zoom}+${step}`));
   replace(dev ? /getNormalizedZoom\(appState\.zoom\.value - ZOOM_STEP\)/g : /Ao\(o\.zoom\.value-Fn\)/g,
-    `${normalize}(${zoom}<=${step}?${zoom}*.8:Math.max(${step},${zoom}-${step}))`);
+    manualZoom(zoom, `${zoom}<=${step}?${zoom}*.8:Math.max(${step},${zoom}-${step})`));
   replace(dev ? /\(appState\.zoom\.value \* 100\)\.toFixed\(0\)/g : /\(o\.zoom\.value\*100\)\.toFixed\(0\)/g,
     `Number((${zoom}*100).toFixed(${zoom}<${step}?2:0))`);
+
+  const pinchStart = dev ? "initialScale" : "r";
+  const pointerRatio = dev ? "scaleFactor" : "x";
+  const safariRatio = dev ? "event.scale" : "t.scale";
+  replace(dev ? /getNormalizedZoom\(initialScale \* scaleFactor\)/g : /Ao\(r\*x\)(?=:this\.state\.zoom\.value)/g,
+    manualZoom(pinchStart, `${pinchStart}*${pointerRatio}`));
+  replace(dev ? /getNormalizedZoom\(initialScale \* event\.scale\)/g : /Ao\(r\*t\.scale\)/g,
+    manualZoom(pinchStart, `${pinchStart}*${safariRatio}`));
+
+  // The SDK's absolute delta can subtract 10 percentage points per tick.
+  // Keep its pointer anchor and cache handling, but use a bounded ratio.
+  const wheelEvent = dev ? "event" : "t";
+  const wheelDelta = dev ? "deltaY" : "n";
+  const wheelState = dev ? "state" : "m";
+  const wheelZoom = `${wheelState}.zoom.value`;
+  const wheelPixels = `${wheelDelta}*(${wheelEvent}.deltaMode===1?16:${wheelEvent}.deltaMode===2?${wheelState}.height:1)`;
+  const wheelRatio = `Math.exp(-Math.max(-${WHEEL_MAX_DELTA},Math.min(${WHEEL_MAX_DELTA},${wheelPixels}))/${WHEEL_ZOOM_SENSITIVITY})`;
+  replace(dev ? /const sign = Math\.sign\(deltaY\);[\s\S]+?(?=this\.translateCanvas\(\(state\))/g
+    : /let i=Math\.sign\(n\),a=Fn\*100,l=Math\.abs\(n\),s=n;l>a&&\(s=a\*i\);let c=this\.state\.zoom\.value-s\/100;c\+=Math\.log10\(Math\.max\(1,this\.state\.zoom\.value\)\)\*-i\*Math\.min\(1,l\/20\),/g, "");
+  replace(dev ? /getNormalizedZoom\(newZoom\)/g : /Ao\(c\)(?=\},m\),shouldCacheIgnoreZoom:!0)/g,
+    manualZoom(wheelZoom, `${wheelZoom}*${wheelRatio}`));
   return source;
 };
