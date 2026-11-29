@@ -113,25 +113,19 @@ async function assertInitialCamera(page) {
 async function assertReturnAfterPan(page, touch = false) {
   const bounds = await canvas(page).boundingBox();
   assert.ok(bounds);
-  const y = bounds.y + bounds.height / 2;
-  const start = bounds.x + bounds.width * .15;
-  const end = bounds.x + bounds.width * .85;
   const before = await zoom(page);
-  const hand = touch ? boardRegion(page).getByRole('button', { name: 'Перемещение по доске', exact: true }) : null;
-  if (hand) await hand.tap();
-  const button = touch ? 'left' : 'middle';
-  for (let index = 0; index < 2; index++) {
-    await page.mouse.move(start, y);
-    await page.mouse.down({ button });
-    await page.mouse.move(end, y, { steps: 6 });
-    await page.mouse.up({ button });
+  if (touch && engine === webkit) {
+    // Playwright does not provide mouse.wheel in its mobile WebKit profile.
+    await canvas(page).dispatchEvent('wheel', { deltaX: -bounds.width * 2, bubbles: true, cancelable: true });
+  } else {
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    await page.mouse.wheel(-bounds.width * 2, 0);
   }
   await waitForMarker(page, { visible: false });
   if (touch) await control(page, 4).tap();
   else await control(page, 4).click();
   assert.equal(await zoom(page), before, 'return to content preserves the current zoom');
   await waitForMarker(page);
-  if (hand) await hand.tap();
 }
 
 async function resetToActualSize(page, touch = false) {
@@ -149,6 +143,13 @@ async function manuallyZoomOut(page, stopAt) {
   assert.ok(await zoom(page) <= stopAt, 'manual controls reach the requested overview');
 }
 
+async function zoomOutToManualLimit(page) {
+  const decrease = control(page, 0);
+  for (let index = 0; index < 35 && await decrease.isEnabled(); index++) await decrease.tap();
+  assert.ok(await decrease.isDisabled(), 'manual zoom out stops at the local limit');
+  return zoom(page);
+}
+
 async function assertWheelZoomIsBounded(page) {
   const bounds = await canvas(page).boundingBox();
   assert.ok(bounds);
@@ -160,7 +161,8 @@ async function assertWheelZoomIsBounded(page) {
     assert.ok(value >= 50 && value < 100, `a short wheel burst keeps a usable zoom, got ${value}%`);
     for (let index = 0; index < 60 && await zoom(page) > 5; index++) await page.mouse.wheel(0, 1000);
     value = await zoom(page);
-    assert.ok(value >= 5 && value < 10, `continuous manual wheel zoom stops at a readable overview, got ${value}%`);
+    assert.equal(value, 5, 'the desktop stops at 5% when it can show the whole drawing at that scale');
+    return value;
   } finally { await page.keyboard.up('Control'); }
 }
 
@@ -185,35 +187,40 @@ async function assertControlsInView(page) {
   }
 }
 
-async function assertBothObjectsFit(page) {
-  const visible = await page.waitForFunction(() => {
+async function assertBothObjectsFit(page, { centered = false, includeNewStroke = false } = {}) {
+  const visible = await page.waitForFunction(({ centered, includeNewStroke }) => {
     const layer = document.querySelector('[data-testid="room-whiteboard-canvas"] canvas.static');
     const dock = document.querySelector('[data-testid="whiteboard-navigation"]');
     if (!layer?.width || !layer.height || !dock?.offsetHeight) return false;
     const layerBounds = layer.getBoundingClientRect();
     const dockTop = (dock.getBoundingClientRect().top - layerBounds.top) * layer.height / layerBounds.height;
     const buffer = layer.getContext('2d').getImageData(0, 0, layer.width, layer.height).data;
-    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity, blueRight = -Infinity, greenLeft = Infinity;
     for (let offset = 0; offset < buffer.length; offset += 4) {
       const r = buffer[offset], g = buffer[offset + 1], b = buffer[offset + 2];
       if (buffer[offset + 3] < 240) continue;
       const red = r === 208 && g === 0 && b === 24;
       const blue = r === 0 && g === 87 && b === 194;
-      if (!red && !blue) continue;
+      const green = includeNewStroke && r === 0 && g === 128 && b === 0;
+      if (!red && !blue && !green) continue;
       const x = (offset / 4) % layer.width;
       const y = Math.floor((offset / 4) / layer.width);
       if (red) left = Math.min(left, x);
-      if (blue) right = Math.max(right, x);
+      if (blue) blueRight = Math.max(blueRight, x);
+      if (green) greenLeft = Math.min(greenLeft, x);
+      right = Math.max(right, x);
       top = Math.min(top, y);
       bottom = Math.max(bottom, y);
     }
-    return left >= 4 && right > left && right <= layer.width - 5 && top >= 1 && bottom > top && bottom < dockTop
+    const isCentered = Math.abs(left + right - layer.width) <= layer.width * .1;
+    const allMarkersVisible = Number.isFinite(left) && blueRight > left && (!includeNewStroke || (greenLeft > blueRight && Number.isFinite(greenLeft)));
+    return allMarkersVisible && (!centered || isCentered) && left >= 4 && right <= layer.width - 5 && top >= 1 && bottom > top && bottom < dockTop
       ? { left, right, top, bottom } : false;
-  }, undefined, { timeout: 5000 });
+  }, { centered, includeNewStroke }, { timeout: 5000 });
   return visible.jsonValue();
 }
 
-async function touchCanvas(page) {
+async function touchCanvas(page, manualMinimum) {
   const cdp = await page.context().newCDPSession(page);
   const bounds = await canvas(page).boundingBox();
   assert.ok(bounds);
@@ -235,7 +242,8 @@ async function touchCanvas(page) {
     await touch('touchEnd');
     const afterPinch = await zoom(page);
     assert.ok(afterPinch < beforePinch, `a real pinch goes below 10%, got ${afterPinch}%`);
-    assert.equal(afterPinch, 5, 'a strong pinch stops at the same manual zoom limit');
+    assert.equal(afterPinch, manualMinimum, 'a strong pinch stops at the same local limit as the minus button');
+    await assertBothObjectsFit(page, { centered: true });
     await control(page, 3).tap();
     const beforePan = await waitForMarker(page, { redOnly: true });
     await touch('touchStart', [finger(1, x - 40, y), finger(2, x + 40, y)]);
@@ -282,7 +290,8 @@ test(`камера доски открывается на 100%, возвраща
     await boardRegion(desktop).getByRole('status').filter({ hasText: /^Сохранено$/ }).waitFor();
     await assertInitialCamera(desktop);
     await assertReturnAfterPan(desktop);
-    await assertWheelZoomIsBounded(desktop);
+    const desktopMinimum = await assertWheelZoomIsBounded(desktop);
+    await assertBothObjectsFit(desktop, { centered: true });
     await resetToActualSize(desktop);
     const phone = { width: 390, height: 844 };
     const tablet = { width: 820, height: 1180 };
@@ -298,21 +307,35 @@ test(`камера доски открывается на 100%, возвраща
       await assertControlsInView(page);
       await control(page, 0).tap();
       await assertReturnAfterPan(page, true);
-      await manuallyZoomOut(page, 5);
-      assert.equal(await zoom(page), 5);
-      assert.ok(await control(page, 0).isDisabled(), 'the minus button stays disabled at the manual zoom limit');
+      const manualMinimum = await zoomOutToManualLimit(page);
+      if (viewport === phone) {
+        assert.ok(manualMinimum < desktopMinimum, `the shared wide drawing needs less than ${desktopMinimum}% on a phone, got ${manualMinimum}%`);
+      } else {
+        assert.equal(manualMinimum, desktopMinimum, 'the tablet can still show the wide drawing at the desktop limit');
+      }
+      await assertBothObjectsFit(page, { centered: true });
+      if (viewport === phone && !owner) {
+        await page.setViewportSize({ width: viewport.height, height: viewport.width });
+        await assertControlsInView(page);
+        await resetToActualSize(page, true);
+        assert.equal(await zoomOutToManualLimit(page), desktopMinimum, 'the landscape phone has room for the desktop scale');
+        await assertBothObjectsFit(page, { centered: true });
+        await page.setViewportSize(viewport);
+        await assertControlsInView(page);
+        await assertBothObjectsFit(page, { centered: true });
+        assert.equal(await zoom(page), manualMinimum, 'the overview adapts on returning to portrait without another action');
+      }
       await control(page, 3).tap();
       const fitted = await zoom(page);
       assert.ok(fitted < 10, `fit must go below 10%, got ${fitted}%`);
       await assertBothObjectsFit(page);
-      if (fitted < 5) assert.ok(await control(page, 0).isDisabled(), 'Fit can go below the manual limit, but more manual zooming out is disabled');
       await control(page, 2).tap();
       assert.ok(await zoom(page) > fitted, 'the overview can be enlarged again');
       await control(page, 3).tap();
       await assertBothObjectsFit(page);
       await screenshot(page, `${layout}-fit`);
       if (viewport === phone && !owner && engine === chromium) {
-        await touchCanvas(page);
+        await touchCanvas(page, manualMinimum);
         await control(page, 3).tap();
         await assertBothObjectsFit(page);
       }
@@ -328,6 +351,9 @@ test(`камера доски открывается на 100%, возвраща
         assert.ok(await rectangle.isChecked(), 'leaving keyboard-selected Hand restores the rectangle tool');
         await page.setViewportSize({ width: viewport.height, height: viewport.width });
         await assertControlsInView(page);
+        await resetToActualSize(page, true);
+        await zoomOutToManualLimit(page);
+        await assertBothObjectsFit(page, { centered: true });
         await control(page, 3).tap();
         await assertBothObjectsFit(page);
         await screenshot(page, 'tablet-landscape-fit');
@@ -335,6 +361,9 @@ test(`камера доски открывается на 100%, возвраща
       await panel.getByRole('button', { name: 'Вернуться в комнату', exact: true }).tap();
       await control(page, 3).scrollIntoViewIfNeeded();
       await assertControlsInView(page);
+      await resetToActualSize(page, true);
+      await zoomOutToManualLimit(page);
+      await assertBothObjectsFit(page, { centered: true });
       await control(page, 3).tap();
       await screenshot(page, `${layout}-inline-fit`);
       await assertBothObjectsFit(page);
@@ -357,6 +386,57 @@ test(`камера доски открывается на 100%, возвраща
     await control(candidate, 3).tap();
     await assertBothObjectsFit(candidate);
     await screenshot(candidate, 'phone-readonly-fit');
+  } finally { await browser.close(); }
+});
+
+test(`рисунок с компьютера расширяет обзор на телефоне и сохраняет обычный вид у другого участника (${engine.name()})`, async () => {
+  const browser = await engine.launch({ headless: true });
+  try {
+    const room = await seedWhiteboard(browser);
+    const desktop = await participant(browser, room, { owner: true });
+    const phone = await participant(browser, room, { viewport: { width: 390, height: 844 }, touch: true });
+    const workingPeer = await participant(browser, room, { owner: true });
+    for (const page of [desktop, phone, workingPeer]) {
+      await boardRegion(page).getByRole('status').filter({ hasText: /^Сохранено$/ }).waitFor();
+      await assertInitialCamera(page);
+    }
+
+    await boardRegion(phone).getByRole('button', { name: 'На весь экран', exact: true }).tap();
+    const phoneOverview = await zoomOutToManualLimit(phone);
+    await assertBothObjectsFit(phone, { centered: true });
+    const workingMarkerBefore = await waitForMarker(workingPeer, { redOnly: true });
+    await assertWheelZoomIsBounded(desktop);
+
+    const tools = boardRegion(desktop).getByRole('group', { name: 'Инструменты доски', exact: true });
+    await tools.getByLabel('Цвет рисования').fill('#008000');
+    await tools.getByRole('button', { name: /^Толщина линии:/ }).click();
+    const widthDialog = desktop.getByRole('dialog', { name: 'Толщина линии', exact: true });
+    const widthField = widthDialog.getByRole('spinbutton', { name: 'Толщина в пикселях', exact: true });
+    await widthField.fill('128');
+    await widthField.press('Enter');
+    await widthDialog.waitFor({ state: 'hidden' });
+    const bounds = await canvas(desktop).boundingBox();
+    assert.ok(bounds);
+    const isNewStroke = element => element.type === 'freedraw' && element.strokeColor === '#008000' && !element.isDeleted;
+    const saved = desktop.waitForResponse(response => response.ok() && sceneChange(response) &&
+      response.request().postDataJSON().elements.some(isNewStroke));
+    const deliveredToWorkingPeer = workingPeer.waitForResponse(async response =>
+      response.ok() && response.request().method() === 'GET' && new URL(response.url()).pathname.endsWith('/whiteboard') &&
+      (await response.json()).elements.some(isNewStroke));
+    const x = bounds.x + bounds.width * .88, y = bounds.y + bounds.height * .45;
+    await desktop.mouse.move(x, y);
+    await desktop.mouse.down();
+    await desktop.mouse.move(bounds.x + bounds.width * .95, y + bounds.height * .08, { steps: 10 });
+    await desktop.mouse.up();
+    const stroke = (await saved).request().postDataJSON().elements.find(isNewStroke);
+    assert.ok(stroke.x > 9220, 'the desktop user drew beyond the previously visible right-hand object');
+
+    await deliveredToWorkingPeer;
+    await assertBothObjectsFit(phone, { centered: true, includeNewStroke: true });
+    assert.ok(await zoom(phone) < phoneOverview, 'the phone overview expands to contain the new contribution');
+    assert.equal(await zoom(workingPeer), 100, 'a peer working at 100% keeps their own scale');
+    assert.deepEqual(await waitForMarker(workingPeer, { redOnly: true }), workingMarkerBefore, 'a peer working at 100% keeps their own position');
+    await screenshot(phone, 'phone-overview-with-desktop-stroke');
   } finally { await browser.close(); }
 });
 

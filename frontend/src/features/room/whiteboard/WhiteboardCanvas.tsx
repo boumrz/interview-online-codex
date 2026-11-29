@@ -1,7 +1,7 @@
 import "./excalidrawAssets";
 import { CanvasCursors } from "../CanvasCursors";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { CaptureUpdateAction, Excalidraw, FONT_FAMILY, convertToExcalidrawElements, exportToBlob, exportToSvg, getCommonBounds, isInvisiblySmallElement, newElementWith, reconcileElements, restoreElements, serializeAsJSON, viewportCoordsToSceneCoords } from "@excalidraw/excalidraw";
+import { CaptureUpdateAction, Excalidraw, FONT_FAMILY, convertToExcalidrawElements, exportToBlob, exportToSvg, getCommonBounds, hashElementsVersion, isInvisiblySmallElement, newElementWith, reconcileElements, restoreElements, serializeAsJSON, viewportCoordsToSceneCoords } from "@excalidraw/excalidraw";
 import type { ExcalidrawElement, OrderedExcalidrawElement } from "@excalidraw/excalidraw/element/types";
 import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile";
 import type { AppState, BinaryFiles, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
@@ -15,7 +15,8 @@ import { imageDimensions, prepareWhiteboardImage } from "./whiteboardImages";
 import { WhiteboardTools } from "./WhiteboardTools";
 import { WhiteboardNavigation } from "./WhiteboardNavigation";
 import { DEFAULT_STROKE_WIDTH_PX, MAX_STROKE_WIDTH_PX, MIN_STROKE_WIDTH_PX, nativeStrokeWidth } from "./whiteboardStrokeWidth";
-import { stepWhiteboardZoom } from "./whiteboardViewport";
+import { MIN_MANUAL_WHITEBOARD_ZOOM, stepWhiteboardZoom, WHITEBOARD_FIT_ZOOM_FACTOR } from "./whiteboardViewport";
+import { centerOverview, keepWhiteboardOverview, measureWhiteboardOverview, sameWhiteboardOverview, updateWhiteboardOverview, type WhiteboardAppState } from "./whiteboardOverview";
 import styles from "./WhiteboardTools.module.css";
 
 // Scope shortcuts to the visible tools. Text entry and normal browser shortcuts
@@ -185,6 +186,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
   const readyCallback = useRef(onReady); readyCallback.current = onReady;
   const sdkRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const navigationRef = useRef<HTMLDivElement>(null);
+  const lastOverviewMeasurement = useRef<{ elements: readonly ExcalidrawElement[]; version: number; width: number; height: number; bottomInset: number }>();
   const toolBeforePan = useRef<Parameters<ExcalidrawImperativeAPI["setActiveTool"]>[0]>({ type: "freedraw", locked: true });
   const importGate = useRef({ active, readOnly, generation: 0 });
   if (importGate.current.active !== active || importGate.current.readOnly !== readOnly) {
@@ -206,6 +208,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
   const [activeTool, setActiveTool] = useState<AppState["activeTool"]["type"]>("freedraw");
   const [color, setColor] = useState(drawingColor);
   const [canClear, setCanClear] = useState(false);
+  const [zoomFloor, setZoomFloor] = useState<number>(MIN_MANUAL_WHITEBOARD_ZOOM);
   const [cursorView, setCursorView] = useState({ width: 0, height: 0, scale: 1, x: 0, y: 0 });
   const cursorCallback = useRef(onCursor);
   if (cursorCallback.current !== onCursor) {
@@ -267,6 +270,23 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
       if (hostRef.current?.contains(document.activeElement)) focusCanvas();
     }
     onAppStateChange(appState);
+    if (active && appState.cursorButton !== "down") {
+      const { width, height, interhubOverview } = appState as WhiteboardAppState;
+      const bottomInset = navigationBottomInset(navigationRef.current);
+      const version = hashElementsVersion(elements);
+      const previous = lastOverviewMeasurement.current;
+      const resized = !previous || previous.width !== width || previous.height !== height || previous.bottomInset !== bottomInset;
+      if (resized || previous.elements !== elements || previous.version !== version) {
+        lastOverviewMeasurement.current = { elements, version, width, height, bottomInset };
+        const overview = measureWhiteboardOverview(elements, width, height, bottomInset);
+        setZoomFloor(overview?.floor ?? MIN_MANUAL_WHITEBOARD_ZOOM);
+        const sdk = sdkRef.current;
+        if (sdk && !sameWhiteboardOverview(interhubOverview, overview)) {
+          const camera = resized ? keepWhiteboardOverview(interhubOverview, overview, appState) : undefined;
+          updateWhiteboardOverview(sdk, overview, camera);
+        }
+      }
+    }
     const host = hostRef.current?.getBoundingClientRect();
     const view = { width: host?.width ?? appState.width, height: host?.height ?? appState.height,
       scale: appState.zoom.value, x: appState.scrollX * appState.zoom.value + appState.offsetLeft - (host?.left ?? appState.offsetLeft),
@@ -384,6 +404,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
   const attach = useCallback((sdk: ExcalidrawImperativeAPI) => {
     if (sdkRef.current === sdk) return;
     sdkRef.current = sdk;
+    lastOverviewMeasurement.current = undefined;
     sdk.updateScene({ appState: { viewBackgroundColor: background.current }, captureUpdate: CaptureUpdateAction.NEVER });
     let firstScene = true;
     const handle: WhiteboardCanvasHandle = {
@@ -401,7 +422,12 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
         const unchanged = current.length === next.length && current.every((element, index) => element.id === next[index].id && element.version === next[index].version && element.versionNonce === next[index].versionNonce);
         // Own ACKs usually leave the visible scene untouched. Avoid a native
         // remote-update cycle while a local stroke or text entry is in flight.
-        if (replaceLocal || !unchanged) sdk.updateScene({ elements: next, captureUpdate: CaptureUpdateAction.NEVER });
+        if (replaceLocal || !unchanged) {
+          const appState = sdk.getAppState() as WhiteboardAppState;
+          const overview = measureWhiteboardOverview(next, appState.width, appState.height, navigationBottomInset(navigationRef.current));
+          const camera = !firstScene && importGate.current.active ? keepWhiteboardOverview(appState.interhubOverview, overview, appState) : undefined;
+          updateWhiteboardOverview(sdk, overview, camera, next);
+        }
         if (replaceLocal || firstScene) sdk.history.clear();
         if (firstScene) {
           const visible = next.filter(element => !element.isDeleted);
@@ -539,11 +565,18 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
         }}
         UIOptions={{ tools: { image: false }, canvasActions: { clearCanvas: false, loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, changeViewBackgroundColor: false, toggleTheme: false } }}
       />
-      {active && <WhiteboardNavigation navigationRef={navigationRef} zoom={cursorView.scale} canFit={canClear}
+      {active && <WhiteboardNavigation navigationRef={navigationRef} zoom={cursorView.scale} zoomFloor={zoomFloor} canFit={canClear}
         panning={activeTool === "hand"} onTogglePan={readOnly ? undefined : togglePan}
         onStep={direction => {
           const sdk = sdkRef.current;
-          if (sdk) setViewportZoom(sdk, stepWhiteboardZoom(sdk.getAppState().zoom.value, direction));
+          if (!sdk) return;
+          const { zoom, interhubOverview } = sdk.getAppState() as WhiteboardAppState;
+          const next = stepWhiteboardZoom(zoom.value, direction, interhubOverview?.floor);
+          if (interhubOverview && next === interhubOverview.floor && next < zoom.value) {
+            sdk.updateScene({ appState: centerOverview(interhubOverview, next), captureUpdate: CaptureUpdateAction.NEVER });
+          } else if (next !== zoom.value) {
+            setViewportZoom(sdk, next);
+          }
         }}
         onReset={() => { const sdk = sdkRef.current; if (sdk) centerWhiteboardContent(sdk, navigationRef.current, 1); }}
         onReturn={() => {
@@ -551,7 +584,7 @@ export default React.memo(function WhiteboardCanvas({ active, readOnly, drawingC
           if (sdk) centerWhiteboardContent(sdk, navigationRef.current, sdk.getAppState().zoom.value);
         }}
         onFit={() => {
-          sdkRef.current?.scrollToContent(undefined, { fitToViewport: true, animate: false, viewportZoomFactor: 0.94, maxZoom: 1,
+          sdkRef.current?.scrollToContent(undefined, { fitToViewport: true, animate: false, viewportZoomFactor: WHITEBOARD_FIT_ZOOM_FACTOR, maxZoom: 1,
             canvasOffsets: { bottom: navigationBottomInset(navigationRef.current) } });
         }}
       />}

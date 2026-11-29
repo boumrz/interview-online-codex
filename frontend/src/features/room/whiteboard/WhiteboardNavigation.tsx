@@ -1,11 +1,12 @@
 import React, { type RefObject } from "react";
 import { CompressOutlined, DragOutlined, MinusOutlined, PlusOutlined, RollbackOutlined, UndoOutlined } from "@ant-design/icons";
-import { formatWhiteboardZoom, MAX_WHITEBOARD_ZOOM, MIN_MANUAL_WHITEBOARD_ZOOM } from "./whiteboardViewport";
+import { formatWhiteboardZoom, MAX_WHITEBOARD_ZOOM } from "./whiteboardViewport";
 import styles from "./WhiteboardNavigation.module.css";
 
 type WhiteboardNavigationProps = {
   navigationRef: RefObject<HTMLDivElement>;
   zoom: number;
+  zoomFloor: number;
   canFit: boolean;
   panning: boolean;
   onTogglePan?: () => void;
@@ -15,7 +16,7 @@ type WhiteboardNavigationProps = {
   onFit(): void;
 };
 
-export function WhiteboardNavigation({ navigationRef, zoom, canFit, panning, onTogglePan, onStep, onReset, onReturn, onFit }: WhiteboardNavigationProps) {
+export function WhiteboardNavigation({ navigationRef, zoom, zoomFloor, canFit, panning, onTogglePan, onStep, onReset, onReturn, onFit }: WhiteboardNavigationProps) {
   const scale = formatWhiteboardZoom(zoom);
   const touchCommand = `${styles.command} ${styles.touchZoom}`;
   return (
@@ -26,7 +27,7 @@ export function WhiteboardNavigation({ navigationRef, zoom, canFit, panning, onT
         <DragOutlined aria-hidden="true" />
       </button>}
       <button type="button" className={touchCommand} aria-label="Уменьшить масштаб" title="Уменьшить масштаб"
-        disabled={zoom <= MIN_MANUAL_WHITEBOARD_ZOOM} onClick={() => onStep(-1)}>
+        disabled={zoom <= zoomFloor} onClick={() => onStep(-1)}>
         <MinusOutlined aria-hidden="true" />
       </button>
       <button type="button" className={`${styles.command} ${styles.scale}`} aria-label="Сбросить масштаб к 100%"

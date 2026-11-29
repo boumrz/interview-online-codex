@@ -22,9 +22,13 @@ const builds = {
     readout: /className: "reset-zoom-button zoom-button"[\s\S]+?children: \[\s*([^\n]+),\s*"%"/,
     actionNames: ["getNormalizedZoom", "ZOOM_STEP", "appState"],
     pointerPinch: /const nextZoom = scaleFactor \? (.*) : this\.state\.zoom\.value;/,
+    pointerPan: /this\.translateCanvas\((\{\s*zoom: zoomState\.zoom,[\s\S]+?shouldCacheIgnoreZoom: true\s*\})\);/,
+    pointerPanNames: ["state", "nextZoom", "zoomState", "deltaX", "deltaY"],
     gesturePinch: /"onGestureChange",[\s\S]+?nextZoom: ([^\n]+)/,
     pointerNames: ["getNormalizedZoom", "initialScale", "scaleFactor"],
-    gestureNames: ["getNormalizedZoom", "initialScale", "event"],
+    gestureNames: ["getNormalizedZoom", "initialScale", "event", "state"],
+    stateForZoom: /var getStateForZoom = ([\s\S]+?);\n\n\/\/ components\/Tooltip.tsx/,
+    nativeOutDisabled: /className: "zoom-out-button zoom-button"[\s\S]+?disabled:\s*([^\n]+),/,
     wheel: /"handleWheel", withBatchedUpdates\(\s*([\s\S]+?)\n    \)\);/,
     wheelNames: ["HTMLCanvasElement", "HTMLTextAreaElement", "HTMLIFrameElement", "KEYS", "isPanning", "ZOOM_STEP", "getStateForZoom", "getNormalizedZoom"],
   },
@@ -39,9 +43,13 @@ const builds = {
     readout: /className:"reset-zoom-button zoom-button"[\s\S]+?children:\[([^\n]+?),"%"\]/,
     actionNames: ["Ao", "Fn", "o"],
     pointerPinch: /\.initialDistance,T=x\?([^;]+):this\.state\.zoom\.value;/,
+    pointerPan: /this\.translateCanvas\((\{zoom:w\.zoom,scrollX:[^{}]+,shouldCacheIgnoreZoom:!0\})\)/,
+    pointerPanNames: ["E", "T", "w", "h", "f"],
     gesturePinch: /"onGestureChange",[\s\S]+?nextZoom:([^}]+)\},n\)/,
     pointerNames: ["Ao", "r", "x"],
-    gestureNames: ["Ao", "r", "t"],
+    gestureNames: ["Ao", "r", "t", "n"],
+    stateForZoom: /var Qo=([\s\S]+?);import\{useEffect as j2\}/,
+    nativeOutDisabled: /className:"zoom-out-button zoom-button"[\s\S]+?disabled:([^,]+),/,
     wheel: /"handleWheel",Fe\(([\s\S]+?)\)\);C\(this,"savePointer"/,
     wheelNames: ["HTMLCanvasElement", "HTMLTextAreaElement", "HTMLIFrameElement", "y", "ll", "Fn", "Qo", "Ao"],
   },
@@ -53,8 +61,8 @@ function expression(source, pattern) {
   return result[1];
 }
 
-function evaluate(source, names, values) {
-  return new Function(...names, `return (${source})`)(...values);
+function evaluate(source, names, values, receiver) {
+  return new Function(...names, `return (${source})`).call(receiver, ...values);
 }
 
 for (const [build, contract] of Object.entries(builds)) {
@@ -65,23 +73,31 @@ for (const [build, contract] of Object.entries(builds)) {
   const [step, min, max] = constants.slice(1).map(Number);
   const normalize = evaluate(expression(chunk, contract.normalize), contract.normalizeNames, [clamp, round, min, max]);
 
-  test(`${build} touch and Safari pinch stop at 5%, while pinching in from Fit stays smooth`, () => {
-    const pointerPinch = (zoom, scale) => evaluate(expression(editor, contract.pointerPinch), contract.pointerNames, [normalize, zoom, scale]);
-    const gesturePinch = (zoom, scale) => evaluate(expression(editor, contract.gesturePinch), contract.gestureNames, [normalize, zoom, { scale }]);
+  test(`${build} touch and Safari pinch stop at the local overview, while pinching in from below it stays smooth`, () => {
+    const pointerPinch = (zoom, scale, floor) => evaluate(expression(editor, contract.pointerPinch), contract.pointerNames, [normalize, zoom, scale], {
+      state: { interhubOverview: floor && { floor } },
+    });
+    const gesturePinch = (zoom, scale, floor) => evaluate(expression(editor, contract.gesturePinch), contract.gestureNames, [normalize, zoom, { scale }, {
+      interhubOverview: floor && { floor },
+    }]);
     for (const pinch of [pointerPinch, gesturePinch]) {
       assert.equal(pinch(.1, .8), .08);
       assert.equal(pinch(.1, .1), .05);
       assert.equal(pinch(.035, .5), .035);
       assert.equal(pinch(.035, 1.2), .042);
       assert.equal(pinch(10, 4), 30);
+      assert.equal(pinch(.1, .1, .025), .025);
+      assert.equal(pinch(.025, .5, .025), .025);
+      assert.equal(pinch(.02, .5, .025), .02);
+      assert.equal(pinch(.02, 1.2, .025), .024);
     }
   });
 
-  test(`${build} modifier wheel scales smoothly without zooming past 5%, while plain wheel pans`, () => {
+  test(`${build} modifier wheel scales smoothly to the local overview, while plain wheel pans`, () => {
     const Canvas = class {};
     const runWheel = new Function(...contract.wheelNames, `return (${expression(editor, contract.wheel)});`);
-    const applyWheel = (zoom, deltaY, deltaMode = 0, modifier = { ctrlKey: true }) => {
-      const state = { zoom: { value: zoom }, scrollX: 4, scrollY: 8, height: 500 };
+    const applyWheel = (zoom, deltaY, deltaMode = 0, modifier = { ctrlKey: true }, floor) => {
+      const state = { zoom: { value: zoom }, scrollX: 4, scrollY: 8, height: 500, interhubOverview: floor && { floor } };
       const camera = { x: 95, y: 65 };
       const editor = {
         state, lastViewportPosition: camera,
@@ -104,6 +120,8 @@ for (const [build, contract] of Object.entries(builds)) {
     let zoom = .1;
     for (let tick = 0; tick < 100; tick++) zoom = applyWheel(zoom, 120, 0, { metaKey: true }).zoom.value;
     assert.equal(zoom, .05);
+    for (let tick = 0; tick < 100; tick++) zoom = applyWheel(zoom, 120, 0, { metaKey: true }, .025).zoom.value;
+    assert.equal(zoom, .025);
     assert.equal(applyWheel(.035, 120).zoom.value, .035);
     assert.ok(applyWheel(.035, -120).zoom.value > .035 && applyWheel(.035, -120).zoom.value < .05);
     assert.equal(applyWheel(30, -120).zoom.value, 30);
@@ -124,7 +142,9 @@ for (const [build, contract] of Object.entries(builds)) {
 
   test(`${build} desktop actions approach 10%, step below it and show fractions in the readout`, () => {
     const readout = zoom => evaluate(expression(editor, contract.readout), contract.actionNames, [normalize, step, { zoom: { value: zoom } }]);
-    const change = (name, zoom) => evaluate(expression(editor, contract.action(name)), contract.actionNames, [normalize, step, { zoom: { value: zoom } }]);
+    const change = (name, zoom, floor) => evaluate(expression(editor, contract.action(name)), contract.actionNames, [normalize, step, {
+      zoom: { value: zoom }, interhubOverview: floor && { floor },
+    }]);
     assert.equal(Number(readout(.001)), .1);
     assert.equal(Number(readout(.03)), 3);
     assert.equal(Number(readout(.5)), 50);
@@ -137,5 +157,37 @@ for (const [build, contract] of Object.entries(builds)) {
     assert.equal(change("In", .08), .1);
     assert.equal(change("In", .1), .2);
     assert.equal(change("Out", .6), .5);
+    assert.equal(change("Out", .03, .025), .025);
+    assert.equal(change("Out", .01, .025), .01);
+    const outDisabled = (zoom, floor) => evaluate(expression(editor, contract.nativeOutDisabled), [...contract.actionNames, "MIN_ZOOM", "Kd"], [
+      normalize, step, { zoom: { value: zoom }, interhubOverview: floor && { floor } }, min, min,
+    ]);
+    assert.equal(outDisabled(.03, .025), false);
+    assert.equal(outDisabled(.025, .025), true);
+    assert.equal(outDisabled(.02, .025), true);
+  });
+
+  test(`${build} enters the centered overview once and preserves the camera anchor otherwise`, () => {
+    const changeCamera = evaluate(expression(editor, contract.stateForZoom), [], []);
+    const state = {
+      offsetLeft: 10, offsetTop: 15, width: 300, height: 500,
+      scrollX: 4, scrollY: 8, zoom: { value: .03 },
+      interhubOverview: { floor: .025, centerX: 1000, centerY: 1500, bottomInset: 100 },
+    };
+    assert.deepEqual(changeCamera({ viewportX: 30, viewportY: 50, nextZoom: .025 }, state), {
+      scrollX: 5000, scrollY: 6500, zoom: { value: .025 },
+    });
+    const anchor = (current, nextZoom) => changeCamera({ viewportX: 30, viewportY: 50, nextZoom }, {
+      ...state, zoom: { value: current },
+    });
+    assert.deepEqual(anchor(.025, .025), { scrollX: 4, scrollY: 8, zoom: { value: .025 } });
+    assert.deepEqual(anchor(.02, .02), { scrollX: 4, scrollY: 8, zoom: { value: .02 } });
+    assert.notEqual(anchor(.035, .03).scrollX, 5000);
+
+    const pinchPan = (current, nextZoom) => evaluate(expression(editor, contract.pointerPan), contract.pointerPanNames, [
+      { ...state, zoom: { value: current } }, nextZoom, anchor(current, nextZoom), 3, -2,
+    ]);
+    assert.deepEqual(pinchPan(.03, .025), { scrollX: 5000, scrollY: 6500, zoom: { value: .025 }, shouldCacheIgnoreZoom: true });
+    assert.deepEqual(pinchPan(.025, .025), { scrollX: 244, scrollY: -152, zoom: { value: .025 }, shouldCacheIgnoreZoom: true });
   });
 }
